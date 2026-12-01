@@ -6,13 +6,19 @@ description: Use gh-watcher for every GitHub Actions and pull request lifecycle 
 # gh-watcher
 
 **Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait.**
-Start each wait as a background command with `--json`. Keep the session active and continue independent work during the wait. Receive the command's JSON and exit code, then act on the result.
+Start each wait as a background command with `--json`. Continue independent work during the wait, then hand the wait to the harness so T3 shows **Waiting** instead of **Working**. Receive the command's JSON and exit code on wake, then act on the result.
 
 T3 `watch_pull_request` and other harness notifications can supplement the command. Never use a notification in place of the wait or as the sole trigger to resume work. Do not use `gh run watch`, `gh pr checks --watch`, sleep loops, manual status polling or a direct GitHub polling fallback.
 
-- **Claude Code in T3.** Start Bash with `run_in_background: true`. Call `t3_background_wait` with the task ID and keep the turn open until the command completes.
-- **Codex in T3.** Use the shell tool's long-running command support. Keep the turn open and use its command session handle to receive the output and exit code.
-- **Other harnesses.** Use the harness's background command support and collect the completion result in the active session.
+### Waiting in T3 Code (all providers)
+
+To show **Waiting** in T3 Code, mark the background command with `t3_background_wait` and **end the turn** once independent work is done. Keeping the turn open forces **Working**.
+
+- **Claude Code.** Start Bash with `run_in_background: true`. Call `t3_background_wait` with the task ID (load it with `ToolSearch` if deferred), then end the turn. T3 shows **Waiting** and wakes the thread when the command exits.
+- **Gemini / Antigravity.** Start `run_command` with a short `WaitMsBeforeAsync` (such as `500`) so it runs in the background. If `t3_background_wait` is present, call it with the task ID. End the turn without polling so the harness wakes the thread on exit.
+- **OpenCode, Cursor and ACP agents (Kimi, Z.AI, OpenCode Go).** Start the wait as a background shell command. Call `t3_background_wait` with the shell ID (or PID where supported), then end the turn. T3 shows **Waiting** and wakes the thread on exit.
+- **Codex.** Start the wait as a background command. If `t3_background_wait` is available and accepts the command session ID, end the turn so T3 shows **Waiting** and wakes on exit. If `t3_background_wait` is unavailable or returns unsupported, keep the turn open and read the command session handle until it completes.
+- **Grok and other harnesses.** Start the wait in the background. If `t3_background_wait` is available, call it with the task or shell ID and end the turn. Otherwise, end the turn if the harness wakes automatically on exit, or hold the turn open until the command finishes.
 
 ## Relay configuration
 

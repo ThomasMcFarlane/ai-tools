@@ -14,7 +14,7 @@ Three CLIs let you check external state, wait for changes, resume work, and quiz
 
 ### gh-watcher (GitHub Actions and pull requests)
 
-Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait. Start each wait in the background with `--json`. Keep the session active and receive the command's JSON and exit code before you act on the result.
+Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait. Start each wait in the background with `--json`. In T3 Code, call `t3_background_wait` with the background task or shell ID when available and **end the turn** so T3 shows **Waiting** and wakes the thread on exit. On Gemini / Antigravity, start `run_command` with a short `WaitMsBeforeAsync` (such as `500`), call `t3_background_wait` if present, and end the turn. On Codex or other harnesses where `t3_background_wait` is unavailable or unsupported, keep the turn open until the command finishes. Receive the command's JSON and exit code before you act on the result.
 
 - Before merging, wait for checks with `gh-watcher wait --repo octo-org/hello-world --pr 17 --json`.
 - For lifecycle events, use `gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json`.
