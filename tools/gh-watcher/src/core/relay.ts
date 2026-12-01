@@ -5,7 +5,14 @@
  * it polls only for owners without webhooks. This client only talks to the relay and has no
  * fallback to `gh`.
  */
-import { aggregateState, failedChecksOf, isFailureish, latestPerWorkflow, SUCCESS_CONCLUSIONS } from './check-state.js';
+import {
+  aggregateState,
+  failedChecksOf,
+  failedRunsOf,
+  isFailureish,
+  latestPerWorkflow,
+  SUCCESS_CONCLUSIONS,
+} from './check-state.js';
 import { MAX_EVENT_WAIT_SECONDS } from './events.js';
 import { targetKey } from './types.js';
 import type {
@@ -595,6 +602,7 @@ export function snapshotToReport(
     state,
     runs,
     checks,
+    failedRuns: state === 'failure' ? failedRunsOf(runs) : [],
     failedSteps: state === 'failure' ? failedStepsOf(snapshot.runs, runs) : [],
     failedChecks: state === 'failure' ? failedChecksOf(checks) : [],
     checkedAt: snapshot.fetched_at ?? now().toISOString(),

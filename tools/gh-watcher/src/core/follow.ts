@@ -1,6 +1,15 @@
 import { jobsByRun, type StatusResponse } from './relay.js';
 import { waitForTerminal, type WaitDeps, type WaitOptions, type WaitSource } from './wait.js';
-import type { CheckReport, CheckState, ExternalCheck, FailedCheck, FailedStep, GhJobInfo, GhRunInfo } from './types.js';
+import type {
+  CheckReport,
+  CheckState,
+  ExternalCheck,
+  FailedCheck,
+  FailedRun,
+  FailedStep,
+  GhJobInfo,
+  GhRunInfo,
+} from './types.js';
 
 export interface FollowRun extends GhRunInfo {
   jobs: GhJobInfo[];
@@ -12,6 +21,7 @@ export interface FollowLine {
   state: CheckState;
   runs: FollowRun[];
   checks: ExternalCheck[];
+  failedRuns: FailedRun[];
   failedSteps: FailedStep[];
   failedChecks: FailedCheck[];
   source: WaitSource;
@@ -58,6 +68,7 @@ export async function followTarget(options: WaitOptions, deps: FollowDeps): Prom
       state: report.state,
       runs,
       checks: report.checks,
+      failedRuns: report.failedRuns,
       failedSteps: report.failedSteps,
       failedChecks: report.failedChecks,
       source: 'relay',
@@ -97,6 +108,7 @@ export async function followTarget(options: WaitOptions, deps: FollowDeps): Prom
     state: 'pending',
     runs: [],
     checks: [],
+    failedRuns: [],
     failedSteps: [],
     failedChecks: [],
     source: 'relay',

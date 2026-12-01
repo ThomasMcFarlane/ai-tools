@@ -72,7 +72,7 @@ describe('removed polling flags', () => {
 });
 
 describe('cli output through the relay', () => {
-  it('wait --json reports source relay, relaySource and warning, exit 0', async () => {
+  it('wait --json reports runs, source relay, relaySource and warning, exit 0', async () => {
     const relay = fakeRelay([snapshot(1, [runJson(1, 'completed', 'success')], { source: 'relay-poll', warning: 'relay polls' })]);
     vi.stubGlobal('fetch', relay.fetchFn);
     vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -80,7 +80,58 @@ describe('cli output through the relay', () => {
     vi.spyOn(console, 'log').mockImplementation((line: string) => out.push(line));
     await run(['node', 'gh-watcher', 'wait', '--repo', REPO, '--commit', 'a'.repeat(40), '--events-url', 'http://relay.invalid', '--json']);
     expect(process.exitCode).toBe(0);
-    expect(JSON.parse(out.join('\n'))).toMatchObject({ state: 'success', source: 'relay', relaySource: 'relay-poll', warning: 'relay polls' });
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      state: 'success',
+      runs: [{ databaseId: 1, workflowName: 'W1', status: 'completed', conclusion: 'success' }],
+      source: 'relay',
+      relaySource: 'relay-poll',
+      warning: 'relay polls',
+    });
+  });
+
+  it('wait --json reports runs and failedRuns when a sibling workflow is cancelled with no failed steps', async () => {
+    const relay = fakeRelay([
+      snapshot(1, [
+        runJson(101, 'completed', 'success', { name: 'CI', html_url: 'https://example.com/run/101' }),
+        runJson(102, 'completed', 'cancelled', { name: 'Host App', html_url: 'https://example.com/run/102' }),
+      ]),
+    ]);
+    vi.stubGlobal('fetch', relay.fetchFn);
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const out: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line: string) => out.push(line));
+    await run(['node', 'gh-watcher', 'wait', '--repo', REPO, '--commit', 'a'.repeat(40), '--events-url', 'http://relay.invalid', '--json']);
+    expect(process.exitCode).toBe(1);
+    const parsed = JSON.parse(out.join('\n')) as Record<string, unknown>;
+    expect(parsed).toMatchObject({
+      state: 'failure',
+      runsCount: 2,
+      runs: [
+        { databaseId: 101, workflowName: 'CI', status: 'completed', conclusion: 'success', url: 'https://example.com/run/101' },
+        { databaseId: 102, workflowName: 'Host App', status: 'completed', conclusion: 'cancelled', url: 'https://example.com/run/102' },
+      ],
+      failedRuns: [
+        { databaseId: 102, workflowName: 'Host App', status: 'completed', conclusion: 'cancelled', url: 'https://example.com/run/102' },
+      ],
+      failedSteps: [],
+      failedChecks: [],
+    });
+  });
+
+  it('wait prints the cancelled workflow and url in human output on failure', async () => {
+    const relay = fakeRelay([
+      snapshot(1, [
+        runJson(101, 'completed', 'success', { name: 'CI', html_url: 'https://example.com/run/101' }),
+        runJson(102, 'completed', 'cancelled', { name: 'Host App', html_url: 'https://example.com/run/102' }),
+      ]),
+    ]);
+    vi.stubGlobal('fetch', relay.fetchFn);
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const out: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((line: string) => out.push(line));
+    await run(['node', 'gh-watcher', 'wait', '--repo', REPO, '--commit', 'a'.repeat(40), '--events-url', 'http://relay.invalid']);
+    expect(process.exitCode).toBe(1);
+    expect(out.join('\n')).toContain("run 102 'Host App' ended with cancelled (https://example.com/run/102)");
   });
 
   it('wait exits 1 on failure', async () => {

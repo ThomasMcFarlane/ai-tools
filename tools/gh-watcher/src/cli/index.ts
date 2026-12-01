@@ -2,12 +2,21 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
+import { summariseRun } from '../core/check-state.js';
 import { resolveEventsUrl } from '../core/events.js';
 import { readStatus } from '../core/wait.js';
 import { RelayUnreachableError } from '../core/relay.js';
 import { followTarget } from '../core/follow.js';
 import { waitForTerminal, type WaitResult, type WaitSource } from '../core/wait.js';
-import type { CheckReport, CheckState, FailedCheck, FailedStep, WatchTarget } from '../core/types.js';
+import type {
+  CheckReport,
+  CheckState,
+  FailedCheck,
+  FailedRun,
+  FailedStep,
+  RunSummary,
+  WatchTarget,
+} from '../core/types.js';
 import { formatDuration, parseDuration } from './duration.js';
 import { printJson, printTable } from './output.js';
 import { parseNumberOption, parseTargetFlagsOrExit, type TargetFlags } from './target.js';
@@ -34,6 +43,8 @@ interface WaitOutcome {
   state: CheckState;
   runsCount: number;
   checksCount: number;
+  runs: RunSummary[];
+  failedRuns?: FailedRun[];
   failedChecks?: FailedCheck[];
   checkedAt: string;
   failedSteps?: FailedStep[];
@@ -44,6 +55,14 @@ interface WaitOutcome {
 
 function resolveRepo(repo: string | undefined): string {
   return resolveRepoOrExit(repo);
+}
+
+function describeFailedRuns(failedRuns: FailedRun[]): void {
+  for (const run of failedRuns) {
+    console.log(
+      `run ${run.databaseId} '${run.workflowName}' ended with ${run.conclusion ?? run.status}${run.url.length > 0 ? ` (${run.url})` : ''}`,
+    );
+  }
 }
 
 function describeFailedSteps(failedSteps: FailedStep[]): void {
@@ -118,6 +137,7 @@ function emitWaitOutcome(outcome: WaitOutcome, json: boolean | undefined): void 
   console.log(
     `${outcome.state}: ${outcome.runsCount} run(s) and ${outcome.checksCount} other check(s) checked at ${outcome.checkedAt}`,
   );
+  describeFailedRuns(outcome.failedRuns ?? []);
   describeFailedSteps(outcome.failedSteps ?? []);
   describeFailedChecks(outcome.failedChecks ?? []);
 }
@@ -207,6 +227,7 @@ async function waitAction(flags: WaitFlags): Promise<void> {
     state: report.state,
     runsCount: report.runs.length,
     checksCount: report.checks.length,
+    runs: report.runs.map(summariseRun),
     checkedAt: report.checkedAt,
     source: result.source,
   };
@@ -217,6 +238,7 @@ async function waitAction(flags: WaitFlags): Promise<void> {
     outcome.warning = report.warning;
   }
   if (report.state === 'failure') {
+    outcome.failedRuns = report.failedRuns;
     outcome.failedSteps = report.failedSteps;
     outcome.failedChecks = report.failedChecks;
   }

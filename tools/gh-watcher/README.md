@@ -127,8 +127,7 @@ Takes the same target flags as `status`, plus:
 | `--json` | off | Emit the outcome as JSON. |
 
 While it waits, `wait` writes a `.` to stderr for each change that leaves the state pending,
-and a line `check 'NAME' is STATUS` when a non-Actions check appears or changes. On failure the outcome lists
-`failedSteps` and `failedChecks`. The JSON outcome carries `source` (always `"relay"`), `relaySource` and `warning`.
+and a line `check 'NAME' is STATUS` when a non-Actions check appears or changes. The JSON outcome always includes `runs` (each with `databaseId`, `workflowName`, `status`, `conclusion` and `url`). On failure the outcome also lists `failedRuns` (every non-success run with its conclusion, including `cancelled` runs with no jobs), `failedSteps` and `failedChecks`, and human output prints each failed run, step and check. The JSON outcome carries `source` (always `"relay"`), `relaySource` and `warning`.
 
 | Code | Meaning |
 | --- | --- |

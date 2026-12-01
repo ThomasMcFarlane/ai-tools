@@ -9,6 +9,7 @@ import type {
   CheckReport,
   CheckState,
   FailedCheck,
+  FailedRun,
   FailedStep,
   GhEvent,
   GhWatchSpec,
@@ -71,9 +72,15 @@ function summaryLines(
   state: CheckState,
   failedSteps: FailedStep[],
   failedChecks: FailedCheck[],
+  failedRuns: FailedRun[] = [],
 ): string[] {
   const lines = [`gh-watcher: ${repo} ${key} is ${state}`];
   if (state === 'failure') {
+    for (const run of failedRuns.slice(0, 3)) {
+      lines.push(
+        `run ${run.databaseId} '${run.workflowName}' ended with ${run.conclusion ?? run.status}${run.url.length > 0 ? ` (${run.url})` : ''}`,
+      );
+    }
     for (const step of failedSteps.slice(0, 3)) {
       lines.push(`step ${step.stepNumber} '${step.stepName}' failed in job '${step.jobName}' (run ${step.runId})`);
     }
@@ -85,7 +92,14 @@ function summaryLines(
 }
 
 export function describeEvent(event: GhEvent): string {
-  const lines = summaryLines(event.repo, event.targetKey, event.state, event.failedSteps, event.failedChecks ?? []);
+  const lines = summaryLines(
+    event.repo,
+    event.targetKey,
+    event.state,
+    event.failedSteps,
+    event.failedChecks ?? [],
+    event.failedRuns ?? [],
+  );
   for (const prEvent of event.prEvents ?? []) {
     lines.push(`pr event: ${describePrEvent(prEvent)}`);
   }
@@ -163,6 +177,7 @@ async function checkOne(spec: GhWatchSpec, deps: EngineDeps | undefined, manual:
         state: 'none',
         runs: [],
         checks: [],
+        failedRuns: [],
         failedSteps: [],
         failedChecks: [],
         checkedAt: (deps?.now ?? (() => new Date()))().toISOString(),
@@ -184,6 +199,7 @@ async function checkOne(spec: GhWatchSpec, deps: EngineDeps | undefined, manual:
     repo: spec.repo,
     targetKey: report.targetKey,
     state: report.state,
+    failedRuns: report.failedRuns,
     failedSteps: report.failedSteps,
     failedChecks: report.failedChecks,
     runsCount: report.runs.length,
@@ -196,7 +212,9 @@ async function checkOne(spec: GhWatchSpec, deps: EngineDeps | undefined, manual:
   }
   if (shouldFire) {
     const summary = [
-      ...(ciDue ? summaryLines(spec.repo, report.targetKey, report.state, report.failedSteps, report.failedChecks) : []),
+      ...(ciDue
+        ? summaryLines(spec.repo, report.targetKey, report.state, report.failedSteps, report.failedChecks, report.failedRuns)
+        : []),
       ...(pr?.snapshot !== undefined && prMatched.length > 0
         ? [
             `gh-watcher: ${spec.repo} ${report.targetKey} PR #${pr.snapshot.number} "${pr.snapshot.title}"`,
@@ -212,6 +230,7 @@ async function checkOne(spec: GhWatchSpec, deps: EngineDeps | undefined, manual:
     };
     if (ciDue) {
       payload['state'] = report.state;
+      payload['failedRuns'] = report.failedRuns;
       payload['failedSteps'] = report.failedSteps;
       payload['failedChecks'] = report.failedChecks;
       payload['runsCount'] = report.runs.length;
