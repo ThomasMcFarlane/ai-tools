@@ -5,11 +5,11 @@ description: Wait for GitHub Actions, pull request checks and pull request lifec
 # gh-watcher
 
 **Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait.**
-Start each wait as a background command with `--json`. Keep the session active and continue independent work during the wait. Receive the command's JSON and exit code, then act on the result.
+Start each wait as a background command with `--json`. Continue independent work during the wait, then receive the command's JSON and exit code before you act on the result.
 
 T3 `watch_pull_request` and other harness notifications can supplement the command. Never use a notification in place of the wait or as the sole trigger to resume work. Do not use `gh run watch`, `gh pr checks --watch`, sleep loops, manual status polling or a direct GitHub polling fallback.
 
-Use the harness background command support to collect the result in the active session.
+In T3 Code, start the wait as a background shell command, call `t3_background_wait` with its shell ID, and **end the turn**. T3 shows **Waiting** and wakes the thread when the command exits. Outside T3, use the harness background command support and collect the result on exit.
 
 Use gh-watcher 0.7.0 or later. Configure the relay with `GH_WATCHER_EVENTS_URL` or `--events-url <url>`. The CLI reads state only from that relay.
 
