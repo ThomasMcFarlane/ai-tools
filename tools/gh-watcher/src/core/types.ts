@@ -47,6 +47,16 @@ export interface FailedStep {
   stepNumber: number;
 }
 
+export interface RunSummary {
+  databaseId: number;
+  workflowName: string;
+  status: string;
+  conclusion: string | null;
+  url: string;
+}
+
+export type FailedRun = RunSummary;
+
 export type CheckState = 'pending' | 'success' | 'failure' | 'none';
 
 /** Normalised outcome of one check that is not a GitHub Actions workflow run. */
@@ -84,6 +94,7 @@ export interface CheckReport {
   runs: GhRunInfo[];
   /** Non-Actions checks (third-party check runs and commit statuses) on the same commit. */
   checks: ExternalCheck[];
+  failedRuns: FailedRun[];
   failedSteps: FailedStep[];
   /** Failed non-Actions checks; empty unless the state is `failure`. */
   failedChecks: FailedCheck[];
@@ -215,6 +226,7 @@ export interface GhEvent {
   repo: string;
   targetKey: string;
   state: CheckState;
+  failedRuns?: FailedRun[];
   failedSteps: FailedStep[];
   failedChecks?: FailedCheck[];
   runsCount: number;

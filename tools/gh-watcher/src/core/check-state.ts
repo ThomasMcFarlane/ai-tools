@@ -1,4 +1,4 @@
-import type { CheckState, ExternalCheck, FailedCheck, GhRunInfo } from './types.js';
+import type { CheckState, ExternalCheck, FailedCheck, FailedRun, GhRunInfo, RunSummary } from './types.js';
 
 export const FAILURE_CONCLUSIONS: readonly string[] = [
   'failure',
@@ -68,6 +68,20 @@ export function aggregateState(runs: GhRunInfo[], checks: ExternalCheck[] = []):
     return 'success';
   }
   return 'failure';
+}
+
+export function summariseRun(run: GhRunInfo): RunSummary {
+  return {
+    databaseId: run.databaseId,
+    workflowName: run.workflowName,
+    status: run.status,
+    conclusion: run.conclusion,
+    url: run.url,
+  };
+}
+
+export function failedRunsOf(runs: GhRunInfo[]): FailedRun[] {
+  return runs.filter((run) => !isOpenRun(run) && !isGreenRun(run)).map(summariseRun);
 }
 
 export function failedChecksOf(checks: ExternalCheck[]): FailedCheck[] {
