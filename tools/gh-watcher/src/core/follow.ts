@@ -1,5 +1,6 @@
 import { jobsByRun, type StatusResponse } from './relay.js';
 import { waitForTerminal, type WaitDeps, type WaitOptions, type WaitSource } from './wait.js';
+import { targetKey } from './types.js';
 import type {
   CheckReport,
   CheckState,
@@ -9,6 +10,7 @@ import type {
   FailedStep,
   GhJobInfo,
   GhRunInfo,
+  PrEndedState,
 } from './types.js';
 
 export interface FollowRun extends GhRunInfo {
@@ -18,7 +20,7 @@ export interface FollowRun extends GhRunInfo {
 export interface FollowLine {
   repo: string;
   targetKey: string;
-  state: CheckState;
+  state: CheckState | PrEndedState;
   runs: FollowRun[];
   checks: ExternalCheck[];
   failedRuns: FailedRun[];
@@ -30,6 +32,13 @@ export interface FollowLine {
   checkedAt: string;
   isFinal: boolean;
   timedOut?: boolean;
+  pr?: number;
+  url?: string;
+  head_sha?: string;
+  merged_at?: string | null;
+  merged_by?: string | null;
+  merge_commit_sha?: string | null;
+  closed_at?: string | null;
 }
 
 export interface FollowDeps extends Omit<WaitDeps, 'onPending'> {
@@ -37,7 +46,7 @@ export interface FollowDeps extends Omit<WaitDeps, 'onPending'> {
 }
 
 export interface FollowResult {
-  exitCode: 0 | 1 | 124;
+  exitCode: 0 | 1 | 3 | 124;
 }
 
 function shapeJobs(jobs: GhJobInfo[]): GhJobInfo[] {
@@ -61,7 +70,10 @@ export async function followTarget(options: WaitOptions, deps: FollowDeps): Prom
 
   const build = (report: CheckReport, snapshot: StatusResponse, isFinal: boolean): FollowLine => {
     const jobs = jobsByRun(snapshot);
-    const runs: FollowRun[] = report.runs.map((run) => ({ ...run, jobs: shapeJobs(jobs.get(run.databaseId) ?? []) }));
+    const runs: FollowRun[] = report.runs.map((run) => ({
+      ...run,
+      jobs: shapeJobs(jobs.get(run.databaseId) ?? []),
+    }));
     const line: FollowLine = {
       repo: report.repo,
       targetKey: report.targetKey,
@@ -101,6 +113,36 @@ export async function followTarget(options: WaitOptions, deps: FollowDeps): Prom
   if (result.kind === 'terminal') {
     send(build(result.report, result.snapshot, true));
     return { exitCode: result.report.state === 'success' ? 0 : 1 };
+  }
+  if (result.kind === 'pr_ended') {
+    const line: FollowLine = {
+      repo: options.repo,
+      targetKey: last?.targetKey ?? targetKey(options.target),
+      state: result.pr.state,
+      runs: last?.runs ?? [],
+      checks: last?.checks ?? [],
+      failedRuns: last?.failedRuns ?? [],
+      failedSteps: last?.failedSteps ?? [],
+      failedChecks: last?.failedChecks ?? [],
+      source: result.source,
+      checkedAt: result.pr.checkedAt,
+      isFinal: true,
+      pr: result.pr.pr,
+      url: result.pr.url,
+      head_sha: result.pr.head_sha,
+      merged_at: result.pr.merged_at,
+      merged_by: result.pr.merged_by,
+      merge_commit_sha: result.pr.merge_commit_sha,
+      closed_at: result.pr.closed_at,
+    };
+    if (result.pr.relaySource !== undefined) {
+      line.relaySource = result.pr.relaySource;
+    }
+    if (result.pr.warning !== undefined) {
+      line.warning = result.pr.warning;
+    }
+    send(line);
+    return { exitCode: 3 };
   }
   const base: FollowLine = last ?? {
     repo: options.repo,

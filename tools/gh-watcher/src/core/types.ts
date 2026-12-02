@@ -127,6 +127,22 @@ export type PrEventKind = (typeof PR_EVENT_KINDS)[number];
 
 export type PrState = 'OPEN' | 'CLOSED' | 'MERGED';
 
+export type PrEndedState = 'merged' | 'closed';
+
+export interface PrEndedInfo {
+  state: PrEndedState;
+  pr: number;
+  url: string;
+  head_sha: string;
+  merged_at: string | null;
+  merged_by: string | null;
+  merge_commit_sha: string | null;
+  closed_at: string | null;
+  checkedAt: string;
+  relaySource?: 'webhook' | 'relay-poll';
+  warning?: string;
+}
+
 export interface PrComment {
   id: string;
   author: string;
@@ -160,6 +176,8 @@ export interface PrSnapshot {
   headRef: string;
   reviewDecision: string | null;
   mergedAt?: string;
+  mergedBy?: string;
+  mergeCommitSha?: string;
   closedAt?: string;
   comments: PrComment[];
   reviews: PrReview[];

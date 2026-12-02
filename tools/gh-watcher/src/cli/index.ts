@@ -14,6 +14,7 @@ import type {
   FailedCheck,
   FailedRun,
   FailedStep,
+  PrEndedInfo,
   RunSummary,
   WatchTarget,
 } from '../core/types.js';
@@ -67,7 +68,9 @@ function describeFailedRuns(failedRuns: FailedRun[]): void {
 
 function describeFailedSteps(failedSteps: FailedStep[]): void {
   for (const step of failedSteps) {
-    console.log(`step ${step.stepNumber} '${step.stepName}' failed in job '${step.jobName}' (run ${step.runId})`);
+    console.log(
+      `step ${step.stepNumber} '${step.stepName}' failed in job '${step.jobName}' (run ${step.runId})`,
+    );
   }
 }
 
@@ -83,7 +86,12 @@ async function statusAction(flags: RepoTargetFlags): Promise<void> {
   const timeoutMs = Math.min(parseDuration(flags.timeout ?? '10m'), MAX_WAIT_TIMEOUT_MS);
   let report: CheckReport;
   try {
-    report = await readStatus({ repo, target, timeoutMs, eventsUrl: resolveEventsUrl(flags.eventsUrl) });
+    report = await readStatus({
+      repo,
+      target,
+      timeoutMs,
+      eventsUrl: resolveEventsUrl(flags.eventsUrl),
+    });
   } catch (error) {
     if (reportRelayError(error, flags.json)) {
       return;
@@ -96,7 +104,9 @@ async function statusAction(flags: RepoTargetFlags): Promise<void> {
     printJson(report);
     return;
   }
-  console.log(`${report.repo} ${report.targetKey} is ${report.state} (checked ${report.checkedAt})`);
+  console.log(
+    `${report.repo} ${report.targetKey} is ${report.state} (checked ${report.checkedAt})`,
+  );
   if (report.runs.length === 0) {
     console.log(report.checks.length === 0 ? 'no runs or checks' : 'no runs');
   } else {
@@ -128,6 +138,18 @@ async function statusAction(flags: RepoTargetFlags): Promise<void> {
   describeFailedChecks(report.failedChecks);
 }
 
+function formatPrEndedSummary(pr: PrEndedInfo): string {
+  const url = pr.url.length > 0 ? ` (${pr.url})` : '';
+  if (pr.state === 'merged') {
+    const at = pr.merged_at !== null ? ` at ${pr.merged_at}` : '';
+    const by = pr.merged_by !== null ? ` by ${pr.merged_by}` : '';
+    const sha = pr.merge_commit_sha !== null ? ` (merge sha ${pr.merge_commit_sha})` : '';
+    return `merged: PR #${pr.pr} was merged${at}${by}${sha}${url}`;
+  }
+  const at = pr.closed_at !== null ? ` at ${pr.closed_at}` : '';
+  return `closed: PR #${pr.pr} was closed without merging${at}${url}`;
+}
+
 function emitWaitOutcome(outcome: WaitOutcome, json: boolean | undefined): void {
   if (json) {
     printJson(outcome);
@@ -143,7 +165,9 @@ function emitWaitOutcome(outcome: WaitOutcome, json: boolean | undefined): void 
 }
 
 /** Bad arguments: exit 2, and with --json a JSON error on stdout so the output is never empty. */
-function parseWaitArgs(flags: WaitFlags): { repo: string; target: WatchTarget; timeoutMs: number } | undefined {
+function parseWaitArgs(
+  flags: WaitFlags,
+): { repo: string; target: WatchTarget; timeoutMs: number } | undefined {
   try {
     const repo = resolveRepo(flags.repo);
     const target = parseTargetFlagsOrExit(flags);
@@ -178,7 +202,12 @@ async function waitAction(flags: WaitFlags): Promise<void> {
             return;
           }
           // Report every status change of a non-Actions check; otherwise just show liveness.
-          const next = new Map(report.checks.map((check) => [`${check.kind}:${check.source}:${check.name}`, check.status]));
+          const next = new Map(
+            report.checks.map((check) => [
+              `${check.kind}:${check.source}:${check.name}`,
+              check.status,
+            ]),
+          );
           let changed = false;
           for (const check of report.checks) {
             const key = `${check.kind}:${check.source}:${check.name}`;
@@ -199,7 +228,10 @@ async function waitAction(flags: WaitFlags): Promise<void> {
       return;
     }
     if (flags.json) {
-      printJson({ error: 'error', message: error instanceof Error ? error.message : String(error) });
+      printJson({
+        error: 'error',
+        message: error instanceof Error ? error.message : String(error),
+      });
     } else {
       console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -220,6 +252,16 @@ async function waitAction(flags: WaitFlags): Promise<void> {
       console.error(`timed out after ${formatDuration(timeoutMs)}`);
     }
     process.exitCode = 124;
+    return;
+  }
+  if (result.kind === 'pr_ended') {
+    if (flags.json) {
+      printJson({ ...result.pr, source: result.source });
+    } else {
+      process.stderr.write('\n');
+      console.log(formatPrEndedSummary(result.pr));
+    }
+    process.exitCode = 3;
     return;
   }
   const { report } = result;
@@ -258,7 +300,9 @@ async function followAction(flags: WaitFlags): Promise<void> {
     process.exitCode = exitCode;
   } catch (error) {
     if (error instanceof RelayUnreachableError) {
-      process.stdout.write(`${JSON.stringify({ error: 'relay_unreachable', url: error.url, message: error.message })}\n`);
+      process.stdout.write(
+        `${JSON.stringify({ error: 'relay_unreachable', url: error.url, message: error.message })}\n`,
+      );
     }
     if (reportRelayError(error, false)) {
       return;
@@ -270,7 +314,9 @@ async function followAction(flags: WaitFlags): Promise<void> {
 
 function buildProgram(): Command {
   const p = new Command();
-  p.name('gh-watcher').description('Watch every check on a commit (Actions runs, check runs, commit statuses), fire hooks on step failure or full success');
+  p.name('gh-watcher').description(
+    'Watch every check on a commit (Actions runs, check runs, commit statuses), fire hooks on step failure or full success',
+  );
   p.command('status')
     .description('Check the current state of runs for a target once')
     .option('--repo <owner/name>', 'repository in OWNER/NAME form (defaults to GH_REPO)')
@@ -285,26 +331,36 @@ function buildProgram(): Command {
       await statusAction(opts as RepoTargetFlags);
     });
   p.command('wait')
-    .description('Wait until runs for a target succeed or fail (long-polls the relay; never polls GitHub)')
+    .description(
+      'Wait until runs for a target succeed or fail, or the pull request is merged or closed (long-polls the relay; never polls GitHub)',
+    )
     .option('--repo <owner/name>', 'repository in OWNER/NAME form (defaults to GH_REPO)')
     .option('--pr <number>', 'pull request number', parseNumberOption)
     .option('--branch <name>', 'branch name')
     .option('--commit <sha>', 'commit sha')
     .option('--run <id>', 'run id', parseNumberOption)
-    .option('--timeout <duration>', 'optional overall wait limit; without it the wait never times out')
+    .option(
+      '--timeout <duration>',
+      'optional overall wait limit; without it the wait never times out',
+    )
     .option('--events-url <url>', 'relay base URL (defaults to GH_WATCHER_EVENTS_URL)')
     .option('--json', 'emit the outcome as JSON', false)
     .action(async (opts) => {
       await waitAction(opts as WaitFlags);
     });
   p.command('follow')
-    .description('Like wait, but print one JSON line per check (runs, jobs, steps) until the runs finish')
+    .description(
+      'Like wait, but print one JSON line per check (runs, jobs, steps) until the runs finish',
+    )
     .option('--repo <owner/name>', 'repository in OWNER/NAME form (defaults to GH_REPO)')
     .option('--pr <number>', 'pull request number', parseNumberOption)
     .option('--branch <name>', 'branch name')
     .option('--commit <sha>', 'commit sha')
     .option('--run <id>', 'run id', parseNumberOption)
-    .option('--timeout <duration>', 'optional overall follow limit; without it the follow never times out')
+    .option(
+      '--timeout <duration>',
+      'optional overall follow limit; without it the follow never times out',
+    )
     .option('--events-url <url>', 'relay base URL (defaults to GH_WATCHER_EVENTS_URL)')
     .action(async (opts) => {
       await followAction(opts as WaitFlags);
