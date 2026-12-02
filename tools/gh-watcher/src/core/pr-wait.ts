@@ -12,7 +12,7 @@ export interface PrWaitOptions {
   repo: string;
   target: PrTarget;
   kinds: PrEventKind[];
-  /** `--on any`: every kind is wanted and the initial state is not matched. */
+  /** `--on any`: every kind is wanted; open initial states are skipped, while merged or closed still match unless `changesOnly`. */
   any?: boolean;
   timeoutMs: number;
   /** ISO time: comments, reviews and inline comments after it count as new. */
@@ -34,11 +34,36 @@ export interface PrWaitDeps {
 }
 
 export type PrWaitResult =
-  | { kind: 'matched'; events: PrEvent[]; pr: PrSummary; source: PrWaitSource; relaySource?: 'webhook' | 'relay-poll'; warning?: string }
-  | { kind: 'ended'; events: PrEvent[]; pr: PrSummary; source: PrWaitSource; relaySource?: 'webhook' | 'relay-poll'; warning?: string }
-  | { kind: 'timeout'; events: PrEvent[]; pr?: PrSummary; source: PrWaitSource; relaySource?: 'webhook' | 'relay-poll'; warning?: string };
+  | {
+      kind: 'matched';
+      events: PrEvent[];
+      pr: PrSummary;
+      source: PrWaitSource;
+      relaySource?: 'webhook' | 'relay-poll';
+      warning?: string;
+    }
+  | {
+      kind: 'ended';
+      events: PrEvent[];
+      pr: PrSummary;
+      source: PrWaitSource;
+      relaySource?: 'webhook' | 'relay-poll';
+      warning?: string;
+    }
+  | {
+      kind: 'timeout';
+      events: PrEvent[];
+      pr?: PrSummary;
+      source: PrWaitSource;
+      relaySource?: 'webhook' | 'relay-poll';
+      warning?: string;
+    };
 
-async function watchPr(options: PrWaitOptions, deps: PrWaitDeps, follow: boolean): Promise<PrWaitResult> {
+async function watchPr(
+  options: PrWaitOptions,
+  deps: PrWaitDeps,
+  follow: boolean,
+): Promise<PrWaitResult> {
   const clock = deps.now ?? Date.now;
   const deadline = clock() + options.timeoutMs;
   const session = new RelaySession({
@@ -71,12 +96,19 @@ async function watchPr(options: PrWaitOptions, deps: PrWaitDeps, follow: boolean
       }
     }
     if (follow) {
-      return snapshot.state === 'OPEN' ? undefined : { kind: 'ended', events: seen, pr: summary, source: 'relay', ...extra() };
+      return snapshot.state === 'OPEN'
+        ? undefined
+        : { kind: 'ended', events: seen, pr: summary, source: 'relay', ...extra() };
     }
-    return matched ? { kind: 'matched', events: seen, pr: summary, source: 'relay', ...extra() } : undefined;
+    return matched
+      ? { kind: 'matched', events: seen, pr: summary, source: 'relay', ...extra() }
+      : undefined;
   };
 
-  const prTarget = options.target.kind === 'pr' ? { number: options.target.number } : { branch: options.target.branch };
+  const prTarget =
+    options.target.kind === 'pr'
+      ? { number: options.target.number }
+      : { branch: options.target.branch };
   let after = 0;
   let probed = false;
   let sawNone = false;
@@ -85,8 +117,16 @@ async function watchPr(options: PrWaitOptions, deps: PrWaitDeps, follow: boolean
     if (remaining <= 0 && previous !== undefined) {
       return { kind: 'timeout', events: seen, pr: summary, source: 'relay', ...extra() };
     }
-    const waitSeconds = !probed ? 0 : Math.min(MAX_EVENT_WAIT_SECONDS, Math.max(1, Math.ceil(remaining / 1000)));
-    const response = await session.prStatus(options.repo, prTarget, after, waitSeconds, options.since);
+    const waitSeconds = !probed
+      ? 0
+      : Math.min(MAX_EVENT_WAIT_SECONDS, Math.max(1, Math.ceil(remaining / 1000)));
+    const response = await session.prStatus(
+      options.repo,
+      prTarget,
+      after,
+      waitSeconds,
+      options.since,
+    );
     probed = true;
     deps.onPoll?.();
     relaySource = response.source;
@@ -102,10 +142,13 @@ async function watchPr(options: PrWaitOptions, deps: PrWaitDeps, follow: boolean
         if (previous !== undefined || sawNone) {
           // A pull request appeared after the start, or replaced the one watched.
           events.push(...diffPr(undefined, snapshot));
-        } else if (options.changesOnly !== true && options.any !== true) {
-          for (const event of stateEvents(snapshot)) {
-            if (wanted.has(event.kind)) {
-              events.push({ ...event, initial: true });
+        } else if (options.changesOnly !== true) {
+          const isTerminalPrState = snapshot.state === 'MERGED' || snapshot.state === 'CLOSED';
+          if (options.any !== true || isTerminalPrState) {
+            for (const event of stateEvents(snapshot)) {
+              if (wanted.has(event.kind)) {
+                events.push({ ...event, initial: true });
+              }
             }
           }
         }
@@ -131,11 +174,17 @@ async function watchPr(options: PrWaitOptions, deps: PrWaitDeps, follow: boolean
 }
 
 /** Return as soon as a wanted pull request event is detected (or already holds, unless `changesOnly`). */
-export function waitForPrEvent(options: PrWaitOptions, deps: PrWaitDeps = {}): Promise<PrWaitResult> {
+export function waitForPrEvent(
+  options: PrWaitOptions,
+  deps: PrWaitDeps = {},
+): Promise<PrWaitResult> {
   return watchPr(options, deps, false);
 }
 
 /** Report every wanted event through `onEvent` until the pull request is merged or closed, or the time runs out. */
-export function followPrEvents(options: PrWaitOptions, deps: PrWaitDeps = {}): Promise<PrWaitResult> {
+export function followPrEvents(
+  options: PrWaitOptions,
+  deps: PrWaitDeps = {},
+): Promise<PrWaitResult> {
   return watchPr(options, deps, true);
 }

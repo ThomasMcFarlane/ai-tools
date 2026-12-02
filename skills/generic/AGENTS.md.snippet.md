@@ -16,13 +16,13 @@ Three CLIs let you check external state, wait for changes, resume work, and quiz
 
 Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait. Start each wait in the background with `--json`. In T3 Code, call `t3_background_wait` with the background task or shell ID when available and **end the turn** so T3 shows **Waiting** and wakes the thread on exit. On Gemini / Antigravity, start `run_command` with a short `WaitMsBeforeAsync` (such as `500`), call `t3_background_wait` if present, and end the turn. On Codex or other harnesses where `t3_background_wait` is unavailable or unsupported, keep the turn open until the command finishes. Receive the command's JSON and exit code before you act on the result.
 
-- Before merging, wait for checks with `gh-watcher wait --repo octo-org/hello-world --pr 17 --json`.
-- For lifecycle events, use `gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json`.
+- Before merging, wait for checks with `gh-watcher wait --repo octo-org/hello-world --pr 17 --json`. For `--pr N`, and for `--branch B` when it resolves to a pull request, `wait` and `follow` watch both `/api/status` and `/api/pr-status` through the relay. If the pull request is merged or closed while checks are pending, they end at once with exit `3`. They also exit `3` at once if the pull request is already merged or closed at start. They never report exit `0`.
+- For lifecycle events, use `gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json`. The default `--on` is `any`, which includes `merged` and `closed`. Unless `--changes-only` is set, `pr wait` returns at once when the pull request is already merged or closed. All requests go through the relay with no GitHub polling from the client.
 - Find exact run IDs in `runs[].databaseId` with `gh-watcher status --repo octo-org/hello-world --commit "$SHA" --json`. Use a full 40-character SHA. Read `state` because `status` returns `0` for any report.
 - Wait on each exact run with `gh-watcher wait --repo octo-org/hello-world --run 123456789 --json`. Include post-merge publication, release, promotion and deployment. If no run exists, wait with `--commit "$SHA"`, then identify and wait for each exact run. Verify the live deployment separately when applicable.
-- On `0`, inspect the successful check or matched event. On `1`, inspect `failedSteps` and `failedChecks` and fix failures you own. On `2`, correct the command or report the relay defect. On `124` (only after an explicit `--timeout`, which you must never pass), start the wait again without it. A wait never times out.
+- On `0`, inspect the successful check or matched event. On `1`, inspect `failedSteps` and `failedChecks` and fix failures you own. On `2`, correct the command or report the relay defect. On `3`, the pull request was merged or closed before checks finished (never reported as `0`). JSON includes `state` (`"merged"` or `"closed"`), `pr`, `url`, `head_sha`, `merged_at`, `merged_by`, `merge_commit_sha`, `closed_at`, `checkedAt`, `source: "relay"`, and optional `relaySource` and `warning`. Absent merge fields, and merge fields when closed without merge, are `null`. Read `state`, `merged_at`, `merged_by` and `merge_commit_sha` (or `closed_at`), stop waiting on PR checks, and follow post-merge runs on `merge_commit_sha` if merged and needed. On `124` (only after an explicit `--timeout`, which you must never pass), start the wait again without it. A wait never times out.
 
-Set `GH_WATCHER_EVENTS_URL` or use `--events-url <url>`. T3 `watch_pull_request` and other notifications can supplement the wait. Never use them as the sole trigger to resume. Do not use GitHub CLI watch commands, sleep loops, manual status polling or a direct GitHub polling fallback. See the [canonical gh-watcher skill](https://github.com/ThomasMcFarlane/ai-tools/blob/main/skills/claude-code/gh-watcher/SKILL.md).
+Use gh-watcher 0.7.0 or later for relay-only waits, and 0.9.0 or later for immediate wake on PR merge or close during `wait` and `follow`. Set `GH_WATCHER_EVENTS_URL` or use `--events-url <url>`. T3 `watch_pull_request` and other notifications can supplement the wait. Never use them as the sole trigger to resume. Do not use GitHub CLI watch commands, sleep loops, manual status polling or a direct GitHub polling fallback. See the [canonical gh-watcher skill](https://github.com/ThomasMcFarlane/ai-tools/blob/main/skills/claude-code/gh-watcher/SKILL.md).
 
 ### repo-ready (learning a repository)
 
@@ -51,12 +51,13 @@ dns-checker wait example.com -t A --expect 203.0.113.10 --timeout 15m --json
 
 ### Exit codes
 
-| Code | Meaning               |
-| ---- | --------------------- |
-| 0    | Success or match      |
-| 1    | No match or not found |
-| 2    | Error                 |
-| 124  | Timeout               |
+| Code | Meaning                                                                   |
+| ---- | ------------------------------------------------------------------------- |
+| 0    | Success or match                                                          |
+| 1    | No match or not found                                                     |
+| 2    | Error                                                                     |
+| 3    | PR merged or closed before checks finished (`gh-watcher wait`, `follow`)  |
+| 124  | Timeout                                                                   |
 
 All three CLIs support `--json` on every result-printing command. Prefer `--json` when an agent consumes the output.
 

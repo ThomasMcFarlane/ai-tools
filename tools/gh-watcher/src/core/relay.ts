@@ -131,6 +131,8 @@ export interface PrStatusResponse extends RelayMeta {
   head_ref: string;
   review_decision: string | null;
   merged_at?: string;
+  merged_by?: string;
+  merge_commit_sha?: string;
   closed_at?: string;
   updated_at?: string;
   comments: RelayLatestItem[];
@@ -334,9 +336,22 @@ export function parsePrStatusResponse(raw: unknown): PrStatusResponse {
     head_sha: text(body['head_sha']),
     head_ref: text(body['head_ref']),
     review_decision: optionalText(body['review_decision']) ?? null,
-    comments: latestItems(body['comments'], body['latest_comment'], ['created_at', 'updated_at', 'at']),
-    reviews: latestItems(body['reviews'], body['latest_review'], ['submitted_at', 'created_at', 'updated_at', 'at']),
-    review_comments: latestItems(body['review_comments'], body['latest_review_comment'], ['created_at', 'updated_at', 'at']),
+    comments: latestItems(body['comments'], body['latest_comment'], [
+      'created_at',
+      'updated_at',
+      'at',
+    ]),
+    reviews: latestItems(body['reviews'], body['latest_review'], [
+      'submitted_at',
+      'created_at',
+      'updated_at',
+      'at',
+    ]),
+    review_comments: latestItems(body['review_comments'], body['latest_review_comment'], [
+      'created_at',
+      'updated_at',
+      'at',
+    ]),
     truncated: body['truncated'] === true,
   };
   if (typeof body['pr'] === 'number') {
@@ -344,19 +359,45 @@ export function parsePrStatusResponse(raw: unknown): PrStatusResponse {
   } else if (typeof body['number'] === 'number') {
     response.pr = body['number'];
   }
-  for (const key of ['merged_at', 'closed_at', 'updated_at'] as const) {
+  for (const key of ['closed_at', 'updated_at'] as const) {
     const value = optionalText(body[key]);
     if (value !== undefined) {
       response[key] = value;
     }
   }
+  if (response.state === 'merged') {
+    const mergedAt = optionalText(body['merged_at']);
+    if (mergedAt !== undefined) {
+      response.merged_at = mergedAt;
+    }
+    const mergedByRaw = body['merged_by'];
+    const mergedBy =
+      typeof mergedByRaw === 'string'
+        ? optionalText(mergedByRaw)
+        : optionalText(record(mergedByRaw)['login']);
+    if (mergedBy !== undefined) {
+      response.merged_by = mergedBy;
+    }
+    const mergeCommitSha =
+      optionalText(body['merge_commit_sha']) ?? optionalText(body['merge_sha']);
+    if (mergeCommitSha !== undefined) {
+      response.merge_commit_sha = mergeCommitSha;
+    }
+  }
   return response;
 }
 
-const PR_STATES: Record<'open' | 'closed' | 'merged', PrState> = { open: 'OPEN', closed: 'CLOSED', merged: 'MERGED' };
+const PR_STATES: Record<'open' | 'closed' | 'merged', PrState> = {
+  open: 'OPEN',
+  closed: 'CLOSED',
+  merged: 'MERGED',
+};
 
 /** Map a `/api/pr-status` answer to a pull request snapshot; undefined when the target has no pull request. */
-export function prStatusToSnapshot(response: PrStatusResponse, now: () => Date = () => new Date()): PrSnapshot | undefined {
+export function prStatusToSnapshot(
+  response: PrStatusResponse,
+  now: () => Date = () => new Date(),
+): PrSnapshot | undefined {
   if (response.state === 'none' || response.pr === undefined) {
     return undefined;
   }
@@ -381,7 +422,12 @@ export function prStatusToSnapshot(response: PrStatusResponse, now: () => Date =
       return review;
     });
   const reviewComments: PrReviewComment[] = response.review_comments.map((item) => {
-    const comment: PrReviewComment = { id: item.id, author: item.author ?? '', createdAt: item.at ?? '', url: item.url ?? '' };
+    const comment: PrReviewComment = {
+      id: item.id,
+      author: item.author ?? '',
+      createdAt: item.at ?? '',
+      url: item.url ?? '',
+    };
     if (item.path !== undefined) {
       comment.path = item.path;
     }
@@ -404,6 +450,12 @@ export function prStatusToSnapshot(response: PrStatusResponse, now: () => Date =
   if (response.merged_at !== undefined) {
     snapshot.mergedAt = response.merged_at;
   }
+  if (response.merged_by !== undefined) {
+    snapshot.mergedBy = response.merged_by;
+  }
+  if (response.merge_commit_sha !== undefined) {
+    snapshot.mergeCommitSha = response.merge_commit_sha;
+  }
   if (response.closed_at !== undefined) {
     snapshot.closedAt = response.closed_at;
   }
@@ -413,7 +465,10 @@ export function prStatusToSnapshot(response: PrStatusResponse, now: () => Date =
   return snapshot;
 }
 
-function checkRunStatus(status: string, conclusion: string | null): ExternalCheckStatus | undefined {
+function checkRunStatus(
+  status: string,
+  conclusion: string | null,
+): ExternalCheckStatus | undefined {
   if (status !== 'completed') {
     return 'pending';
   }
@@ -507,7 +562,14 @@ function toCheckRuns(items: RelayCheckRun[]): ExternalCheck[] {
       latest.set(key, { check: undefined, at, id });
       continue;
     }
-    const check: ExternalCheck = { kind: 'check_run', name, source, status, conclusion, url: text(item.html_url) };
+    const check: ExternalCheck = {
+      kind: 'check_run',
+      name,
+      source,
+      status,
+      conclusion,
+      url: text(item.html_url),
+    };
     const updatedAt = text(item.completed_at).length > 0 ? text(item.completed_at) : at;
     if (updatedAt.length > 0) {
       check.updatedAt = updatedAt;
@@ -529,7 +591,14 @@ function toStatuses(items: RelayCommitStatus[]): ExternalCheck[] {
     }
     const state = text(item.state);
     const url = text(item.target_url);
-    const check: ExternalCheck = { kind: 'status', name, source: hostOf(url), status: statusState(state), conclusion: state, url };
+    const check: ExternalCheck = {
+      kind: 'status',
+      name,
+      source: hostOf(url),
+      status: statusState(state),
+      conclusion: state,
+      url,
+    };
     if (at.length > 0) {
       check.updatedAt = at;
     }
@@ -552,7 +621,13 @@ function failedStepsOf(runs: RelayRun[], infos: GhRunInfo[]): FailedStep[] {
       }
       const steps = (job.steps ?? []).filter((step) => step.conclusion === 'failure');
       if (steps.length === 0) {
-        failures.push({ runId: info.databaseId, workflowName: info.workflowName, jobName: job.name, stepName: '', stepNumber: 0 });
+        failures.push({
+          runId: info.databaseId,
+          workflowName: info.workflowName,
+          jobName: job.name,
+          stepName: '',
+          stepNumber: 0,
+        });
         continue;
       }
       for (const step of steps) {
@@ -592,7 +667,10 @@ export function snapshotToReport(
   const checks = [...toCheckRuns(snapshot.check_runs), ...toStatuses(snapshot.statuses)];
   let state = aggregateState(runs, checks);
   // A first fetch not done, or stale data, is never final: keep waiting, never report success.
-  if ((state === 'success' || state === 'failure') && (snapshot.pending === true || snapshot.stale)) {
+  if (
+    (state === 'success' || state === 'failure') &&
+    (snapshot.pending === true || snapshot.stale)
+  ) {
     state = 'pending';
   }
   const report: CheckReport = {
@@ -615,6 +693,21 @@ export function snapshotToReport(
   return report;
 }
 
+export function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof Error && error.name === 'AbortError') ||
+    (typeof error === 'object' &&
+      error !== null &&
+      (error as { name?: unknown }).name === 'AbortError')
+  );
+}
+
+function makeAbortError(): Error {
+  const error = new Error('relay request aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
 export interface RelayConfig {
   /** Relay base URL; undefined means no relay is configured. */
   baseUrl: string | undefined;
@@ -624,6 +717,8 @@ export interface RelayConfig {
   now?: () => number;
   /** Absolute time (ms) when the session gives up on an unreachable relay. */
   deadline: number;
+  /** Optional signal to cancel in-flight requests and back-off sleeps cleanly. */
+  signal?: AbortSignal;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -640,6 +735,7 @@ export class RelaySession {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly log: (line: string) => void;
   private readonly clock: () => number;
+  private readonly signal: AbortSignal | undefined;
   private backoffMs = BACKOFF_START_MS;
   private warned = new Set<string>();
   private boot: string | undefined;
@@ -650,26 +746,100 @@ export class RelaySession {
     this.sleep = config.sleep ?? defaultSleep;
     this.log = config.log ?? ((line: string) => process.stderr.write(`${line}\n`));
     this.clock = config.now ?? Date.now;
+    this.signal = config.signal;
   }
 
   get now(): () => number {
     return this.clock;
   }
 
-  private async requestOnce(path: string, params: Record<string, string>, waitSeconds: number): Promise<unknown> {
+  private async sleepAbortable(ms: number): Promise<void> {
+    if (this.signal === undefined) {
+      await this.sleep(ms);
+      return;
+    }
+    if (this.signal.aborted) {
+      throw makeAbortError();
+    }
+    if (this.config.sleep === undefined) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          clearTimeout(timer);
+          reject(makeAbortError());
+        };
+        const timer = setTimeout(() => {
+          this.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        this.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      return;
+    }
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(makeAbortError());
+      this.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([this.sleep(ms), abortPromise]);
+    } finally {
+      if (onAbort !== undefined) {
+        this.signal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  private async requestOnce(
+    path: string,
+    params: Record<string, string>,
+    waitSeconds: number,
+  ): Promise<unknown> {
+    if (this.signal?.aborted) {
+      throw makeAbortError();
+    }
     const base = this.config.baseUrl as string;
     const url = new URL(path, base.endsWith('/') ? base : `${base}/`);
     for (const [key, value] of Object.entries(params)) {
       url.searchParams.set(key, value);
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => {
+    let rejectOnExternalAbort: ((reason: Error) => void) | undefined;
+    const externalAbortPromise =
+      this.signal === undefined
+        ? undefined
+        : new Promise<never>((_resolve, reject) => {
+            rejectOnExternalAbort = reject;
+          });
+    const onExternalAbort = (): void => {
       controller.abort();
-    }, (waitSeconds + 10) * 1000);
+      rejectOnExternalAbort?.(makeAbortError());
+    };
+    this.signal?.addEventListener('abort', onExternalAbort, { once: true });
+    const timer = setTimeout(
+      () => {
+        controller.abort();
+      },
+      (waitSeconds + 10) * 1000,
+    );
     try {
-      const response = await this.fetchFn(url, { signal: controller.signal, headers: { accept: 'application/json' } });
+      const fetchPromise = this.fetchFn(url, {
+        signal: controller.signal,
+        headers: { accept: 'application/json' },
+      });
+      let response: Response;
+      if (externalAbortPromise === undefined) {
+        response = await fetchPromise;
+      } else {
+        void fetchPromise.catch(() => undefined);
+        response = await Promise.race([fetchPromise, externalAbortPromise]);
+      }
+      if (this.signal?.aborted) {
+        throw makeAbortError();
+      }
       if (response.status === 400) {
-        throw new RelayRequestError(`relay rejected the request: ${(await response.text()).trim().slice(0, 300)}`);
+        throw new RelayRequestError(
+          `relay rejected the request: ${(await response.text()).trim().slice(0, 300)}`,
+        );
       }
       if (!response.ok) {
         throw new RelayFailure('http', `relay answered HTTP ${response.status} at ${base}`);
@@ -677,26 +847,47 @@ export class RelaySession {
       try {
         return await response.json();
       } catch (error) {
+        if (this.signal?.aborted) {
+          throw makeAbortError();
+        }
         if (controller.signal.aborted) {
           throw error;
         }
-        throw new RelayFailure('invalid', `relay sent an unreadable answer at ${base}: ${describe(error)}`);
+        throw new RelayFailure(
+          'invalid',
+          `relay sent an unreadable answer at ${base}: ${describe(error)}`,
+        );
       }
     } catch (error) {
+      if (this.signal?.aborted) {
+        throw makeAbortError();
+      }
       if (error instanceof RelayRequestError || error instanceof RelayFailure) {
         throw error;
       }
       if (controller.signal.aborted) {
         throw new RelayFailure('timeout', `relay timed out after ${waitSeconds + 10} s at ${base}`);
       }
-      throw new RelayFailure('connection', `relay connection failed at ${base}: ${connectionDetail(error)}`);
+      throw new RelayFailure(
+        'connection',
+        `relay connection failed at ${base}: ${connectionDetail(error)}`,
+      );
     } finally {
       clearTimeout(timer);
+      this.signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
   /** Get a parsed relay answer. Retries with back-off (5 s doubling to 60 s) until the deadline. */
-  async get<T>(path: string, params: Record<string, string>, waitSeconds: number, parse: (raw: unknown) => T): Promise<T> {
+  async get<T>(
+    path: string,
+    params: Record<string, string>,
+    waitSeconds: number,
+    parse: (raw: unknown) => T,
+  ): Promise<T> {
+    if (this.signal?.aborted) {
+      throw makeAbortError();
+    }
     const baseUrl = this.config.baseUrl;
     if (baseUrl === undefined) {
       this.log('gh-watcher: ERROR no relay configured (set GH_WATCHER_EVENTS_URL)');
@@ -704,21 +895,36 @@ export class RelaySession {
     }
     const wait = Math.max(0, Math.min(MAX_EVENT_WAIT_SECONDS, Math.floor(waitSeconds)));
     for (;;) {
+      if (this.signal?.aborted) {
+        throw makeAbortError();
+      }
       try {
         const raw = await this.requestOnce(path, { ...params, wait: String(wait) }, wait);
         let parsed: T;
         try {
           parsed = parse(raw);
         } catch (error) {
-          throw new RelayFailure('invalid', `relay sent an unreadable answer at ${baseUrl}: ${describe(error)}`);
+          throw new RelayFailure(
+            'invalid',
+            `relay sent an unreadable answer at ${baseUrl}: ${describe(error)}`,
+          );
         }
         this.backoffMs = BACKOFF_START_MS;
         return parsed;
       } catch (error) {
+        if (this.signal?.aborted || isAbortError(error)) {
+          throw isAbortError(error) ? error : makeAbortError();
+        }
         if (error instanceof RelayRequestError) {
           throw error;
         }
-        const failure = error instanceof RelayFailure ? error : new RelayFailure('connection', `relay connection failed at ${baseUrl}: ${connectionDetail(error)}`);
+        const failure =
+          error instanceof RelayFailure
+            ? error
+            : new RelayFailure(
+                'connection',
+                `relay connection failed at ${baseUrl}: ${connectionDetail(error)}`,
+              );
         this.log(`gh-watcher: ERROR ${failure.message}`);
         const remaining = this.config.deadline - this.clock();
         if (remaining <= 0) {
@@ -726,7 +932,10 @@ export class RelaySession {
         }
         const delay = Math.min(this.backoffMs, remaining);
         this.backoffMs = Math.min(this.backoffMs * 2, BACKOFF_MAX_MS);
-        await this.sleep(delay);
+        await this.sleepAbortable(delay);
+        if (this.signal?.aborted) {
+          throw makeAbortError();
+        }
         if (this.config.deadline - this.clock() <= 0) {
           throw new RelayUnreachableError(baseUrl, failure.message, failure.kind);
         }
@@ -745,7 +954,10 @@ export class RelaySession {
       lines.push(`gh-watcher: warning: ${meta.warning}`);
     }
     if (meta.stale || meta.error !== null) {
-      const detail = meta.error === null ? 'no detail' : `${meta.error.kind}: ${meta.error.message}${meta.error.retry_at !== null ? ` (retry at ${meta.error.retry_at})` : ''}`;
+      const detail =
+        meta.error === null
+          ? 'no detail'
+          : `${meta.error.kind}: ${meta.error.message}${meta.error.retry_at !== null ? ` (retry at ${meta.error.retry_at})` : ''}`;
       lines.push(`gh-watcher: relay data is stale (${detail}); waiting on the relay`);
     }
     for (const line of lines) {
@@ -756,8 +968,19 @@ export class RelaySession {
     }
   }
 
-  async status(target: WatchTarget, repo: string, after: number, waitSeconds: number, jobs: boolean): Promise<StatusResponse> {
-    const response = await this.get('api/status', { repo, ...targetParams(target), after: String(after), jobs: jobs ? '1' : '0' }, waitSeconds, parseStatusResponse);
+  async status(
+    target: WatchTarget,
+    repo: string,
+    after: number,
+    waitSeconds: number,
+    jobs: boolean,
+  ): Promise<StatusResponse> {
+    const response = await this.get(
+      'api/status',
+      { repo, ...targetParams(target), after: String(after), jobs: jobs ? '1' : '0' },
+      waitSeconds,
+      parseStatusResponse,
+    );
     this.note(response);
     return response;
   }
@@ -769,8 +992,14 @@ export class RelaySession {
     waitSeconds: number,
     since?: string,
   ): Promise<PrStatusResponse> {
-    const target: Record<string, string> = 'number' in pr ? { pr: String(pr.number) } : { branch: pr.branch };
-    const response = await this.get('api/pr-status', { repo, ...target, after: String(after), ...(since !== undefined ? { since } : {}) }, waitSeconds, parsePrStatusResponse);
+    const target: Record<string, string> =
+      'number' in pr ? { pr: String(pr.number) } : { branch: pr.branch };
+    const response = await this.get(
+      'api/pr-status',
+      { repo, ...target, after: String(after), ...(since !== undefined ? { since } : {}) },
+      waitSeconds,
+      parsePrStatusResponse,
+    );
     this.note(response);
     return response;
   }

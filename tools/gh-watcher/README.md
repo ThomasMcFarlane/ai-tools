@@ -111,8 +111,9 @@ The JSON report has `source: "relay"`, `relaySource` (`webhook` or `relay-poll`)
 
 ### gh-watcher wait
 
-Block until all checks for a target succeed or fail. `wait` long-polls the relay
-(`/api/status?after=<rev>&wait=25`), so it returns at once when the relay learns of a change.
+Block until all checks for a target succeed or fail. `wait` long-polls the relay (`/api/status?after=<rev>&wait=25`), so it returns at once when the relay learns of a change.
+
+For `--pr N`, and for `--branch B` when the branch resolves to a pull request, `wait` watches both `/api/status` and `/api/pr-status` through the relay. If the pull request is merged or closed while checks are pending, `wait` ends at once with exit `3`. It also exits `3` at once if the pull request is already merged or closed when the wait starts. A merged or closed pull request never reports exit `0` (CI success).
 
 ```sh
 gh-watcher wait [options]
@@ -129,12 +130,15 @@ Takes the same target flags as `status`, plus:
 While it waits, `wait` writes a `.` to stderr for each change that leaves the state pending,
 and a line `check 'NAME' is STATUS` when a non-Actions check appears or changes. The JSON outcome always includes `runs` (each with `databaseId`, `workflowName`, `status`, `conclusion` and `url`). On failure the outcome also lists `failedRuns` (every non-success run with its conclusion, including `cancelled` runs with no jobs), `failedSteps` and `failedChecks`, and human output prints each failed run, step and check. The JSON outcome carries `source` (always `"relay"`), `relaySource` and `warning`.
 
+On exit `3`, the JSON outcome sets `state` to `"merged"` or `"closed"`. It also includes `pr`, `url`, `head_sha`, `merged_at`, `merged_by`, `merge_commit_sha`, `closed_at`, `checkedAt`, `source: "relay"`, and optional `relaySource` and `warning`. Missing merge fields, and merge fields on a pull request closed without merge, are `null`.
+
 | Code | Meaning |
 | --- | --- |
 | `0` | Aggregate state reached `success` |
 | `1` | Aggregate state reached `failure` |
-| `124` | Explicit `--timeout` ended while still `pending` (JSON: `{"state":"pending","timedOut":true,"source":"relay"}`) |
 | `2` | Error: bad flags, or the relay is unreachable or rejected the request |
+| `3` | Pull request was merged or closed before checks finished (never reported as `0`) |
+| `124` | Explicit `--timeout` ended while still `pending` (JSON: `{"state":"pending","timedOut":true,"source":"relay"}`) |
 
 ### gh-watcher follow
 
@@ -151,8 +155,8 @@ Takes the target flags and the `--timeout` and `--events-url` flags of `wait`. E
 ```
 
 Runs carry the fields of `status --json` plus `jobs`. The last line has `isFinal: true`
-(and `timedOut: true` when an explicit `--timeout` ends first). If the relay is unreachable at an explicit `--timeout`, the last line is
-`{"error":"relay_unreachable",...}`. Exit codes match `wait`.
+(and `timedOut: true` when an explicit `--timeout` ends first). For `--pr N`, and for `--branch B` when it resolves to a pull request, `follow` also watches `/api/pr-status` through the relay. If the pull request is merged or closed while checks are pending, or is already merged or closed at start, `follow` ends at once. It prints a final line with `isFinal: true`, `state` (`"merged"` or `"closed"`), and the exit `3` PR fields, then exits `3`. If the relay is unreachable at an explicit `--timeout`, the last line is
+`{"error":"relay_unreachable",...}`. Exit codes match `wait` (`0` success, `1` failure, `2` error, `3` merged or closed, `124` explicit timeout).
 
 ### gh-watcher pr status
 
@@ -218,10 +222,7 @@ Event kinds:
 | `push` | The head commit changed (`from`, `to`). |
 | `review_decision` | The review decision changed (`from`, `to`; `null` means none). |
 
-The first answer is the baseline. With `--since`, the relay sends every comment, review and inline comment after that time, so none is missed. The wait returns as soon as the change since the previous answer
-contains a wanted kind. Unless `--changes-only` is given, a state the pull request is already in
-also matches when the kind is named explicitly (for example `--on merged` on a merged pull request
-returns at once, with `"initial": true` on the event). `--on any` never matches the initial state.
+The first answer is the baseline. With `--since`, the relay sends every comment, review and inline comment after that time, so none is missed. The wait returns as soon as the change since the previous answer contains a wanted kind. The default `--on` is `any`, which includes `merged` and `closed`. Unless `--changes-only` is set, `pr wait` returns at once when the pull request is already merged or closed, including with `--on any`. That event includes `"initial": true`. Other initial states match only when the kind is named explicitly (for example `--on draft`) and `--changes-only` is not set. All requests go through the relay with no GitHub polling from the client.
 
 ```json
 {
@@ -362,7 +363,8 @@ The answer has the same `rev`, `changed`, `source`, `warning`, `stale` and `erro
 | `pr` | Pull request number (needed for `--branch`). |
 | `state` | `open`, `closed`, `merged`, or `none` when the branch has no pull request. |
 | `draft`, `html_url`, `head_sha`, `head_ref`, `base_ref`, `review_decision` | Pull request fields. `title` is not sent. |
-| `merged_at`, `updated_at` | Times; missing or `null` means unknown. |
+| `merged_at`, `closed_at`, `updated_at` | Times. Missing or `null` means unknown. |
+| `merged_by`, `merge_commit_sha` | Optional merge metadata: login of the user who merged the pull request, and the merge commit SHA. Missing or `null` when unknown or closed without merge. |
 | `latest_comment` (issue comments only), `latest_review_comment` (inline), `latest_review` | The newest item of each kind, or `null`. Items are `{id, created_at, updated_at, user}`; reviews are `{id, state, submitted_at, user}`. `user` is the author (a login string or `{login}`). |
 
 ## Targets
@@ -507,11 +509,11 @@ Blocking wait as a background task:
 gh-watcher wait --repo octo-org/hello-world --pr 17 --json &
 ```
 
-- Exit `0`: all runs succeeded; the JSON outcome has `state: "success"`.
-- Exit `1`: something failed; the JSON outcome lists `failedSteps` so the agent can go
-  straight to the broken step.
-- Exit `124`: only with an explicit `--timeout`. A wait without `--timeout` never ends this way.
+- Exit `0`: all runs succeeded. The JSON outcome has `state: "success"`.
+- Exit `1`: a check failed. The JSON outcome lists `failedSteps` and `failedChecks` so the agent can go straight to the broken step.
 - Exit `2`: a bad flag or a relay problem. Never replace the call with your own `gh` polling.
+- Exit `3`: the pull request was merged or closed before checks finished (never reported as exit `0`). Read `state`, `merged_at`, `merged_by` and `merge_commit_sha` (or `closed_at`), then stop waiting on PR checks. If merged, follow post-merge runs on `merge_commit_sha` if needed.
+- Exit `124`: only with an explicit `--timeout`. A wait without `--timeout` never ends this way.
 
 Watcher plus notify for long horizons:
 
