@@ -22,9 +22,9 @@ To show **Waiting** in T3 Code, mark the background command with `t3_background_
 
 ## Relay configuration
 
-Use gh-watcher 0.7.0 or later. Set `GH_WATCHER_EVENTS_URL` or pass `--events-url <url>`. Use `--repo OWNER/NAME` or set `GH_REPO`.
+Use gh-watcher 0.7.0 or later for relay-only waits, and 0.9.0 or later for immediate wake on PR merge or close during `wait` and `follow`. Set `GH_WATCHER_EVENTS_URL` or pass `--events-url <url>`. Use `--repo OWNER/NAME` or set `GH_REPO`.
 
-The CLI reads state only from the relay. The relay shares GitHub webhook data across waiters. For owners without webhooks, the relay can poll GitHub and returns a `warning` in the result. The CLI needs no authenticated `gh` session.
+The CLI reads state only from the relay, with no GitHub polling from the client. The relay shares GitHub webhook data across waiters. For owners without webhooks, the relay can poll GitHub and returns a `warning` in the result. The CLI needs no authenticated `gh` session.
 
 A wait never times out. Never pass `--timeout` to `wait`, `follow`, `pr wait` or `pr follow`: the command waits until the target reaches the state you need, and it retries an unreachable relay without end. Omit the removed polling flags `--source`, `--interval` and `--fallback-interval` from waits. A missing relay configuration fails immediately. If the relay is unreachable, the CLI retries only the relay, with back-off, until it answers.
 
@@ -34,7 +34,11 @@ A wait never times out. Never pass `--timeout` to `wait`, `follow`, `pr wait` or
 gh-watcher wait --repo octo-org/hello-world --pr 17 --json
 ```
 
-The PR target follows the current head and keeps the latest run of each workflow. The aggregate includes Actions runs, checks from other apps and commit statuses. A target with no checks stays in state `none` until checks appear or the wait times out.
+The PR target follows the current head and keeps the latest run of each workflow. The aggregate includes Actions runs, checks from other apps and commit statuses. A target with no checks stays in state `none` until checks appear or the pull request is merged or closed.
+
+For `--pr N`, and for `--branch B` when it resolves to a pull request, `wait` and `follow` watch both `/api/status` and `/api/pr-status` through the relay. If the pull request is merged or closed while checks are still pending, `wait` and `follow` end at once with exit code `3`. They also exit `3` at once if the pull request is already merged or closed at start. They never report exit `0` (CI success).
+
+On exit `3`, the JSON output sets `state` to `"merged"` or `"closed"`. It also includes `pr`, `url`, `head_sha`, `merged_at`, `merged_by`, `merge_commit_sha`, `closed_at`, `checkedAt`, `source: "relay"`, and optional `relaySource` and `warning`. Absent merge fields, and merge fields on a pull request closed without merge, are `null`.
 
 ## Follow each Actions run to completion
 
@@ -64,19 +68,20 @@ gh-watcher pr wait --repo octo-org/hello-world --branch feature/example --on ope
 ```
 
 - Use one of `--pr` and `--branch`. To read a single snapshot, use `gh-watcher pr status` with the same target and `--json`.
-- Separate event kinds with commas. The kinds are `opened`, `reopened`, `closed`, `merged`, `draft`, `ready`, `comment`, `review`, `review_comment`, `push` and `review_decision`. The default is `any`.
-- A named state can match the initial snapshot. Use `--changes-only` to require a new change. The default `any` does not match an initial state.
+- Separate event kinds with commas. The kinds are `opened`, `reopened`, `closed`, `merged`, `draft`, `ready`, `comment`, `review`, `review_comment`, `push` and `review_decision`. The default `--on` is `any`, which includes `merged` and `closed`.
+- Unless `--changes-only` is set, `pr wait` returns at once when the pull request is already merged or closed, including with `--on any`. Other initial states match only when named explicitly. All requests go through the relay with no GitHub polling from the client.
 - Set `--since` to the ISO 8601 time before you act to include comments and reviews that arrive before the wait starts.
 - Read `events` and `pr` from the JSON. Check the event kind and review state before acting.
 
 ## Act on the wait result
 
-| Exit  | Meaning                                                         | Action                                                                               |
-| ----- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `0`   | Checks succeeded or a requested PR event matched                | Read the JSON and continue.                                                          |
-| `1`   | A check failed (`wait`)                                         | Read `failedSteps` and `failedChecks`. Report the failure and fix it if you own it.  |
-| `2`   | Command or relay error                                          | Read the JSON error or stderr. Correct invalid arguments or report the relay defect. |
-| `124` | Only with an explicit `--timeout`: the limit ended first        | Do not pass `--timeout`. Start the wait again without it.                            |
+| Exit  | Meaning                                                                    | Action                                                                                                                                                              |
+| ----- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`   | Checks succeeded or a requested PR event matched                           | Read the JSON and continue.                                                                                                                                         |
+| `1`   | A check failed (`wait`)                                                    | Read `failedSteps` and `failedChecks`. Report the failure and fix it if you own it.                                                                                 |
+| `2`   | Command or relay error                                                     | Read the JSON error or stderr. Correct invalid arguments or report the relay defect.                                                                                |
+| `3`   | Pull request merged or closed before checks finished (`wait` and `follow`) | Read `state`, `merged_at`, `merged_by` and `merge_commit_sha` (or `closed_at`). Stop waiting on PR checks. If merged, follow post-merge runs on `merge_commit_sha`. |
+| `124` | Only with an explicit `--timeout`: the limit ended first                   | Do not pass `--timeout`. Start the wait again without it.                                                                                                           |
 
 ## Persistent watches
 

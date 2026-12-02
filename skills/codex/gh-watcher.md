@@ -7,11 +7,11 @@ T3 `watch_pull_request` and other harness notifications can supplement the comma
 
 In T3 Code, start the wait as a background command. If `t3_background_wait` is available and accepts the command session ID, call it and **end the turn** so T3 shows **Waiting** and wakes the thread when the command exits. If `t3_background_wait` is unavailable or returns unsupported, keep the turn open and read the command session handle until it completes.
 
-Use gh-watcher 0.7.0 or later. Configure the relay with `GH_WATCHER_EVENTS_URL` or `--events-url <url>`. The CLI reads state only from that relay.
+Use gh-watcher 0.7.0 or later for relay-only waits, and 0.9.0 or later for immediate wake on PR merge or close during `wait` and `follow`. Configure the relay with `GH_WATCHER_EVENTS_URL` or `--events-url <url>`. All requests go through the relay with no GitHub polling from the client.
 
 ## Commands
 
-Wait for PR checks before merging.
+Wait for PR checks before merging. For `--pr N`, and for `--branch B` when it resolves to a pull request, `wait` and `follow` watch both `/api/status` and `/api/pr-status` through the relay. If the pull request is merged or closed while checks are pending, they end at once with exit `3`. They also exit `3` at once if the pull request is already merged or closed at start. They never report exit `0`.
 
 ```sh
 gh-watcher wait --repo octo-org/hello-world --pr 17 --json
@@ -30,7 +30,7 @@ If no run exists yet, start a commit wait. After it resolves, identify and wait 
 gh-watcher wait --repo octo-org/hello-world --commit "$SHA" --json
 ```
 
-For lifecycle events, use `pr wait`. Use `--since` with an ISO 8601 time to include reviews and comments since you acted.
+For lifecycle events, use `pr wait`. The default `--on` is `any`, which includes `merged` and `closed`. Unless `--changes-only` is set, `pr wait` returns at once when the pull request is already merged or closed. Use `--since` with an ISO 8601 time to include reviews and comments since you acted.
 
 ```sh
 gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json
@@ -43,6 +43,7 @@ gh-watcher pr wait --repo octo-org/hello-world --branch feature/example --on ope
 - `0`: checks succeeded or the PR event matched. Read the JSON and continue.
 - `1`: a check failed. Read `failedSteps` and `failedChecks`, then fix the failure if you own it.
 - `2`: command or relay error. Correct invalid arguments or report the relay defect.
+- `3`: pull request was merged or closed before checks finished (never reported as `0`). JSON has `state` (`"merged"` or `"closed"`), `pr`, `url`, `head_sha`, `merged_at`, `merged_by`, `merge_commit_sha`, `closed_at`, `checkedAt`, `source: "relay"`, and optional `relaySource` and `warning`. Absent merge fields, and merge fields when closed without merge, are `null`. Read `state`, `merged_at`, `merged_by` and `merge_commit_sha` (or `closed_at`), and stop waiting on PR checks. If merged, follow post-merge runs on `merge_commit_sha` if needed.
 - `124`: only with an explicit `--timeout`. Never pass `--timeout`: a wait never times out. Start the wait again without it.
 
 `status` exits `0` for any report. Read its `state`. A persistent watch can send notifications, but the active session must receive its background wait result.
