@@ -17,7 +17,7 @@ import type {
   RunSummary,
   WatchTarget,
 } from '../core/types.js';
-import { formatDuration, parseDuration } from './duration.js';
+import { formatDuration, parseDuration, parseWaitTimeout } from './duration.js';
 import { printJson, printTable } from './output.js';
 import { parseNumberOption, parseTargetFlagsOrExit, type TargetFlags } from './target.js';
 import { POLLING_REMOVED_MESSAGE, reportRelayError, usesRemovedFlag } from './relay-error.js';
@@ -147,7 +147,7 @@ function parseWaitArgs(flags: WaitFlags): { repo: string; target: WatchTarget; t
   try {
     const repo = resolveRepo(flags.repo);
     const target = parseTargetFlagsOrExit(flags);
-    const timeoutMs = Math.min(parseDuration(flags.timeout ?? '30m'), MAX_WAIT_TIMEOUT_MS);
+    const timeoutMs = parseWaitTimeout(flags.timeout);
     return { repo, target, timeoutMs };
   } catch (error) {
     process.exitCode = 2;
@@ -249,7 +249,7 @@ async function waitAction(flags: WaitFlags): Promise<void> {
 async function followAction(flags: WaitFlags): Promise<void> {
   const repo = resolveRepo(flags.repo);
   const target = parseTargetFlagsOrExit(flags);
-  const timeoutMs = Math.min(parseDuration(flags.timeout ?? '30m'), MAX_WAIT_TIMEOUT_MS);
+  const timeoutMs = parseWaitTimeout(flags.timeout);
   try {
     const { exitCode } = await followTarget(
       { repo, target, timeoutMs, eventsUrl: resolveEventsUrl(flags.eventsUrl) },
@@ -291,7 +291,7 @@ function buildProgram(): Command {
     .option('--branch <name>', 'branch name')
     .option('--commit <sha>', 'commit sha')
     .option('--run <id>', 'run id', parseNumberOption)
-    .option('--timeout <duration>', 'overall wait limit, capped at 24h', '30m')
+    .option('--timeout <duration>', 'optional overall wait limit; without it the wait never times out')
     .option('--events-url <url>', 'relay base URL (defaults to GH_WATCHER_EVENTS_URL)')
     .option('--json', 'emit the outcome as JSON', false)
     .action(async (opts) => {
@@ -304,7 +304,7 @@ function buildProgram(): Command {
     .option('--branch <name>', 'branch name')
     .option('--commit <sha>', 'commit sha')
     .option('--run <id>', 'run id', parseNumberOption)
-    .option('--timeout <duration>', 'overall follow limit, capped at 24h', '30m')
+    .option('--timeout <duration>', 'optional overall follow limit; without it the follow never times out')
     .option('--events-url <url>', 'relay base URL (defaults to GH_WATCHER_EVENTS_URL)')
     .action(async (opts) => {
       await followAction(opts as WaitFlags);

@@ -33,3 +33,8 @@ export function formatDuration(ms: number): string {
   }
   return `${ms}ms`;
 }
+
+/** A wait has no limit unless `--timeout` is given. */
+export function parseWaitTimeout(input: string | undefined): number {
+  return input === undefined ? Number.POSITIVE_INFINITY : parseDuration(input);
+}

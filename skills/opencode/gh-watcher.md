@@ -18,26 +18,26 @@ Use gh-watcher 0.7.0 or later. Configure the relay with `GH_WATCHER_EVENTS_URL` 
 Wait for PR checks before merging.
 
 ```sh
-gh-watcher wait --repo octo-org/hello-world --pr 17 --timeout 45m --json
+gh-watcher wait --repo octo-org/hello-world --pr 17 --json
 ```
 
 For each Actions run you own, including post-merge publication, release, promotion and deployment, find its ID in `runs[].databaseId`. Use the full 40-character SHA of the triggering commit.
 
 ```sh
 gh-watcher status --repo octo-org/hello-world --commit "$SHA" --json
-gh-watcher wait --repo octo-org/hello-world --run 123456789 --timeout 45m --json
+gh-watcher wait --repo octo-org/hello-world --run 123456789 --json
 ```
 
 If no run exists yet, start a commit wait. After it resolves, identify and wait for each exact run. Report each result with its run link. Verify the live deployment separately when applicable.
 
 ```sh
-gh-watcher wait --repo octo-org/hello-world --commit "$SHA" --timeout 45m --json
+gh-watcher wait --repo octo-org/hello-world --commit "$SHA" --json
 ```
 
 For lifecycle events, use `pr wait`. Use `--since` with an ISO 8601 time to include reviews and comments since you acted.
 
 ```sh
-gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --timeout 2h --json
+gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json
 gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on review,comment --since "$ACTED_AT" --json
 gh-watcher pr wait --repo octo-org/hello-world --branch feature/example --on opened --json
 ```
@@ -47,7 +47,7 @@ gh-watcher pr wait --repo octo-org/hello-world --branch feature/example --on ope
 - `0`: checks succeeded or the PR event matched. Read the JSON and continue.
 - `1`: a check failed. Read `failedSteps` and `failedChecks`, then fix the failure if you own it.
 - `2`: command or relay error. Correct invalid arguments or report the relay defect.
-- `124`: timeout. Report it or start a new bounded wait if the task still requires it.
+- `124`: only with an explicit `--timeout`. Never pass `--timeout`: a wait never times out. Start the wait again without it.
 
 `status` exits `0` for any report. Read its `state`. A persistent watch can send notifications, but the active session must receive its background wait result.
 

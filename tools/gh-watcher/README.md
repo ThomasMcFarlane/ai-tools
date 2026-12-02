@@ -122,7 +122,7 @@ Takes the same target flags as `status`, plus:
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--timeout <duration>` | `30m` | Overall wait limit, capped at 24h. |
+| `--timeout <duration>` | none | Optional overall limit. Without it the wait never times out. Agents must not pass it. |
 | `--events-url <url>` | `$GH_WATCHER_EVENTS_URL` | Relay base URL. |
 | `--json` | off | Emit the outcome as JSON. |
 
@@ -133,7 +133,7 @@ and a line `check 'NAME' is STATUS` when a non-Actions check appears or changes.
 | --- | --- |
 | `0` | Aggregate state reached `success` |
 | `1` | Aggregate state reached `failure` |
-| `124` | Timed out while still `pending` (JSON: `{"state":"pending","timedOut":true,"source":"relay"}`) |
+| `124` | Explicit `--timeout` ended while still `pending` (JSON: `{"state":"pending","timedOut":true,"source":"relay"}`) |
 | `2` | Error: bad flags, or the relay is unreachable or rejected the request |
 
 ### gh-watcher follow
@@ -151,7 +151,7 @@ Takes the target flags and the `--timeout` and `--events-url` flags of `wait`. E
 ```
 
 Runs carry the fields of `status --json` plus `jobs`. The last line has `isFinal: true`
-(and `timedOut: true` on timeout). If the relay is unreachable at `--timeout`, the last line is
+(and `timedOut: true` when an explicit `--timeout` ends first). If the relay is unreachable at an explicit `--timeout`, the last line is
 `{"error":"relay_unreachable",...}`. Exit codes match `wait`.
 
 ### gh-watcher pr status
@@ -188,7 +188,7 @@ Block until a wanted pull request event happens. The wait long-polls `/api/pr-st
 and compares each answer with the previous one.
 
 ```sh
-gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --timeout 2h --json
+gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json
 ```
 
 | Flag | Default | Meaning |
@@ -196,7 +196,7 @@ gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --time
 | `--repo <owner/name>` | `$GH_REPO` | Repository in OWNER/NAME form. |
 | `--pr <number>` / `--branch <name>` | | Exactly one is required. With `--branch` and no pull request yet, the wait continues until the relay reports one (that is `opened`). |
 | `--on <kinds>` | `any` | Comma-separated event kinds, or `any` (all kinds). An unknown kind exits `2`. |
-| `--timeout <duration>` | `30m` | Overall limit, capped at 24h. |
+| `--timeout <duration>` | none | Optional overall limit. Without it the wait never times out. |
 | `--since <time>` | | ISO 8601 time. Comments, reviews and inline comments created after it count as new even when already present in the first answer. The relay filters by this time. |
 | `--changes-only` | off | Do not match a state the pull request is already in. |
 | `--events-url <url>` | `$GH_WATCHER_EVENTS_URL` | Relay base URL. |
@@ -233,21 +233,21 @@ returns at once, with `"initial": true` on the event). `--on any` never matches 
 }
 ```
 
-On timeout the outcome is `{"matched":false,"timedOut":true,"events":[],"source":"relay"}`.
+With an explicit `--timeout` that ends first, the outcome is `{"matched":false,"timedOut":true,"events":[],"source":"relay"}`.
 
 | Code | Meaning |
 | --- | --- |
 | `0` | A wanted event matched |
 | `2` | Error: bad flags, relay unreachable at `--timeout`, or relay rejected the request |
-| `124` | Timed out |
+| `124` | Timed out (only with an explicit `--timeout`) |
 
 ### gh-watcher pr follow
 
 Like `pr wait`, but keep going: print one JSON line to stdout for each wanted event until the
-pull request is merged or closed, or the timeout ends. Takes the flags of `pr wait` (without `--json`).
+pull request is merged or closed, or an explicit `--timeout` ends. Takes the flags of `pr wait` (without `--json`).
 Each line is the event with the repository and pull request number:
 `{"repo":"octo-org/hello-world","pr":17,"kind":"review","at":"...","author":"alice","reviewState":"APPROVED"}`.
-On timeout the last line is `{"repo":"...","timedOut":true,"source":"relay"}`.
+With an explicit `--timeout` that ends first, the last line is `{"repo":"...","timedOut":true,"source":"relay"}`.
 Exit codes: `0` merged or closed, `2` error, `124` timed out.
 
 ### gh-watcher watch add
@@ -504,13 +504,13 @@ on Windows). The final directory is `<base>/ai-tools/gh-watcher`.
 Blocking wait as a background task:
 
 ```sh
-gh-watcher wait --repo octo-org/hello-world --pr 17 --timeout 45m --json &
+gh-watcher wait --repo octo-org/hello-world --pr 17 --json &
 ```
 
 - Exit `0`: all runs succeeded; the JSON outcome has `state: "success"`.
 - Exit `1`: something failed; the JSON outcome lists `failedSteps` so the agent can go
   straight to the broken step.
-- Exit `124`: still pending at the timeout; wait again or run `status`.
+- Exit `124`: only with an explicit `--timeout`. A wait without `--timeout` never ends this way.
 - Exit `2`: a bad flag or a relay problem. Never replace the call with your own `gh` polling.
 
 Watcher plus notify for long horizons:
@@ -528,7 +528,7 @@ Timing defaults:
 
 | Context | Default |
 | --- | --- |
-| `wait` overall timeout | `30m`, capped at 24h |
+| `wait`, `follow`, `pr wait`, `pr follow` overall timeout | none (never times out) |
 | Relay long-poll | 25 s per request |
 | Relay retry back-off | 5 s, doubling to 60 s |
 | `watch add` interval | `60s` |

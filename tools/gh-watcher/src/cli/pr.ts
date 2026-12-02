@@ -4,7 +4,7 @@ import { RelaySession, RelayUnreachableError, prStatusToSnapshot } from '../core
 import { followPrEvents, waitForPrEvent, type PrTarget, type PrWaitOptions, type PrWaitResult } from '../core/pr-wait.js';
 import { latestReviewPerAuthor, parseEventKinds } from '../core/pr.js';
 import type { PrSnapshot } from '../core/types.js';
-import { formatDuration, parseDuration } from './duration.js';
+import { formatDuration, parseDuration, parseWaitTimeout } from './duration.js';
 import { printJson } from './output.js';
 import { reportRelayError } from './relay-error.js';
 import { resolveRepoOrExit } from './repo.js';
@@ -126,7 +126,7 @@ function parseWaitOptions(flags: PrWaitFlags): { options: PrWaitOptions; timeout
   } catch (error) {
     return fail(describeError(error));
   }
-  const timeoutMs = Math.min(parseDuration(flags.timeout ?? '30m'), MAX_WAIT_TIMEOUT_MS);
+  const timeoutMs = parseWaitTimeout(flags.timeout);
   if (flags.since !== undefined && Number.isNaN(Date.parse(flags.since))) {
     return fail(`invalid --since "${flags.since}": use an ISO 8601 timestamp`);
   }
@@ -234,7 +234,7 @@ function addTargetOptions(command: Command): Command {
 function addWaitOptions(command: Command): Command {
   return addTargetOptions(command)
     .option('--on <kinds>', 'comma-separated event kinds, or any', 'any')
-    .option('--timeout <duration>', 'overall limit, capped at 24h', '30m')
+    .option('--timeout <duration>', 'optional overall limit; without it the wait never times out')
     .option('--since <time>', 'ISO time: comments and reviews after it count as new even if already present')
     .option('--changes-only', 'do not match a state the pull request is already in', false);
 }
