@@ -26,12 +26,12 @@ Use gh-watcher 0.7.0 or later. Set `GH_WATCHER_EVENTS_URL` or pass `--events-url
 
 The CLI reads state only from the relay. The relay shares GitHub webhook data across waiters. For owners without webhooks, the relay can poll GitHub and returns a `warning` in the result. The CLI needs no authenticated `gh` session.
 
-The wait commands accept `--timeout` (default 30 minutes, maximum 24 hours). Omit the removed polling flags `--source`, `--interval` and `--fallback-interval` from waits. A missing relay configuration fails immediately. If the relay is unreachable, the CLI retries only the relay and returns exit `2` if it remains unreachable at the timeout.
+A wait never times out. Never pass `--timeout` to `wait`, `follow`, `pr wait` or `pr follow`: the command waits until the target reaches the state you need, and it retries an unreachable relay without end. Omit the removed polling flags `--source`, `--interval` and `--fallback-interval` from waits. A missing relay configuration fails immediately. If the relay is unreachable, the CLI retries only the relay, with back-off, until it answers.
 
 ## Wait for checks before merging
 
 ```sh
-gh-watcher wait --repo octo-org/hello-world --pr 17 --timeout 45m --json
+gh-watcher wait --repo octo-org/hello-world --pr 17 --json
 ```
 
 The PR target follows the current head and keeps the latest run of each workflow. The aggregate includes Actions runs, checks from other apps and commit statuses. A target with no checks stays in state `none` until checks appear or the wait times out.
@@ -42,7 +42,7 @@ For CI or releases you own, wait for each exact Actions run, including post-merg
 
 ```sh
 gh-watcher status --repo octo-org/hello-world --commit "$SHA" --json
-gh-watcher wait --repo octo-org/hello-world --run 123456789 --timeout 45m --json
+gh-watcher wait --repo octo-org/hello-world --run 123456789 --json
 ```
 
 Use the full 40-character SHA of the commit that triggers the workflow. Read `runs[].databaseId`, `workflowName` and `url` from the status report. Start a wait for each relevant run ID. The `status` command returns exit `0` for any report, so read its `state`.
@@ -50,7 +50,7 @@ Use the full 40-character SHA of the commit that triggers the workflow. Read `ru
 If no run exists yet, start a wait on the full SHA.
 
 ```sh
-gh-watcher wait --repo octo-org/hello-world --commit "$SHA" --timeout 45m --json
+gh-watcher wait --repo octo-org/hello-world --commit "$SHA" --json
 ```
 
 After that wait resolves, use `status --commit` to identify the runs and wait for each exact ID. The commit wait can finish when other checks finish. Keep any expected workflow pending until you confirm its run result. Report each outcome with the run link. For deployments, separately verify the live version and service health at the deployed endpoint.
@@ -58,7 +58,7 @@ After that wait resolves, use `status --commit` to identify the runs and wait fo
 ## Wait for pull request lifecycle events
 
 ```sh
-gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --timeout 2h --json
+gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json
 gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on review,comment --since "$ACTED_AT" --json
 gh-watcher pr wait --repo octo-org/hello-world --branch feature/example --on opened --json
 ```
@@ -76,7 +76,7 @@ gh-watcher pr wait --repo octo-org/hello-world --branch feature/example --on ope
 | `0`   | Checks succeeded or a requested PR event matched                | Read the JSON and continue.                                                          |
 | `1`   | A check failed (`wait`)                                         | Read `failedSteps` and `failedChecks`. Report the failure and fix it if you own it.  |
 | `2`   | Command or relay error                                          | Read the JSON error or stderr. Correct invalid arguments or report the relay defect. |
-| `124` | The target did not reach the requested state before the timeout | Report the timeout or start a new bounded wait if the task still requires it.        |
+| `124` | Only with an explicit `--timeout`: the limit ended first        | Do not pass `--timeout`. Start the wait again without it.                            |
 
 ## Persistent watches
 

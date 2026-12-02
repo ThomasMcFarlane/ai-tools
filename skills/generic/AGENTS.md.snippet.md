@@ -20,7 +20,7 @@ Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait. Start
 - For lifecycle events, use `gh-watcher pr wait --repo octo-org/hello-world --pr 17 --on merged,closed --json`.
 - Find exact run IDs in `runs[].databaseId` with `gh-watcher status --repo octo-org/hello-world --commit "$SHA" --json`. Use a full 40-character SHA. Read `state` because `status` returns `0` for any report.
 - Wait on each exact run with `gh-watcher wait --repo octo-org/hello-world --run 123456789 --json`. Include post-merge publication, release, promotion and deployment. If no run exists, wait with `--commit "$SHA"`, then identify and wait for each exact run. Verify the live deployment separately when applicable.
-- On `0`, inspect the successful check or matched event. On `1`, inspect `failedSteps` and `failedChecks` and fix failures you own. On `2`, correct the command or report the relay defect. On `124`, report the timeout or start a new bounded wait.
+- On `0`, inspect the successful check or matched event. On `1`, inspect `failedSteps` and `failedChecks` and fix failures you own. On `2`, correct the command or report the relay defect. On `124` (only after an explicit `--timeout`, which you must never pass), start the wait again without it. A wait never times out.
 
 Set `GH_WATCHER_EVENTS_URL` or use `--events-url <url>`. T3 `watch_pull_request` and other notifications can supplement the wait. Never use them as the sole trigger to resume. Do not use GitHub CLI watch commands, sleep loops, manual status polling or a direct GitHub polling fallback. See the [canonical gh-watcher skill](https://github.com/ThomasMcFarlane/ai-tools/blob/main/skills/claude-code/gh-watcher/SKILL.md).
 
