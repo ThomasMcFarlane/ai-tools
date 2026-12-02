@@ -12,7 +12,7 @@ export interface PrWaitOptions {
   repo: string;
   target: PrTarget;
   kinds: PrEventKind[];
-  /** `--on any`: every kind is wanted and the initial state is not matched. */
+  /** `--on any`: every kind is wanted; open initial states are skipped, while merged or closed still match unless `changesOnly`. */
   any?: boolean;
   timeoutMs: number;
   /** ISO time: comments, reviews and inline comments after it count as new. */

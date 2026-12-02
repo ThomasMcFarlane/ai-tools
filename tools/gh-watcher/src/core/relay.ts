@@ -359,23 +359,30 @@ export function parsePrStatusResponse(raw: unknown): PrStatusResponse {
   } else if (typeof body['number'] === 'number') {
     response.pr = body['number'];
   }
-  for (const key of ['merged_at', 'closed_at', 'updated_at'] as const) {
+  for (const key of ['closed_at', 'updated_at'] as const) {
     const value = optionalText(body[key]);
     if (value !== undefined) {
       response[key] = value;
     }
   }
-  const mergedByRaw = body['merged_by'];
-  const mergedBy =
-    typeof mergedByRaw === 'string'
-      ? optionalText(mergedByRaw)
-      : optionalText(record(mergedByRaw)['login']);
-  if (mergedBy !== undefined) {
-    response.merged_by = mergedBy;
-  }
-  const mergeCommitSha = optionalText(body['merge_commit_sha']) ?? optionalText(body['merge_sha']);
-  if (mergeCommitSha !== undefined) {
-    response.merge_commit_sha = mergeCommitSha;
+  if (response.state === 'merged') {
+    const mergedAt = optionalText(body['merged_at']);
+    if (mergedAt !== undefined) {
+      response.merged_at = mergedAt;
+    }
+    const mergedByRaw = body['merged_by'];
+    const mergedBy =
+      typeof mergedByRaw === 'string'
+        ? optionalText(mergedByRaw)
+        : optionalText(record(mergedByRaw)['login']);
+    if (mergedBy !== undefined) {
+      response.merged_by = mergedBy;
+    }
+    const mergeCommitSha =
+      optionalText(body['merge_commit_sha']) ?? optionalText(body['merge_sha']);
+    if (mergeCommitSha !== undefined) {
+      response.merge_commit_sha = mergeCommitSha;
+    }
   }
   return response;
 }

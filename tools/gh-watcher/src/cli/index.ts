@@ -350,7 +350,7 @@ function buildProgram(): Command {
     });
   p.command('follow')
     .description(
-      'Like wait, but print one JSON line per check (runs, jobs, steps) until the runs finish',
+      'Like wait, but print one JSON line per check (runs, jobs, steps) until the runs finish or the pull request is merged or closed',
     )
     .option('--repo <owner/name>', 'repository in OWNER/NAME form (defaults to GH_REPO)')
     .option('--pr <number>', 'pull request number', parseNumberOption)

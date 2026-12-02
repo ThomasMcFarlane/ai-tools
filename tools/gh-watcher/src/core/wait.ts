@@ -57,14 +57,15 @@ function toPrEndedInfo(
   target: { kind: 'pr'; number: number } | { kind: 'branch'; branch: string },
   now: () => Date = () => new Date(),
 ): PrEndedInfo {
+  const merged = response.state === 'merged';
   const info: PrEndedInfo = {
-    state: response.state === 'merged' ? 'merged' : 'closed',
+    state: merged ? 'merged' : 'closed',
     pr: response.pr ?? (target.kind === 'pr' ? target.number : 0),
     url: response.url,
     head_sha: response.head_sha,
-    merged_at: response.merged_at ?? null,
-    merged_by: response.merged_by ?? null,
-    merge_commit_sha: response.merge_commit_sha ?? null,
+    merged_at: merged ? (response.merged_at ?? null) : null,
+    merged_by: merged ? (response.merged_by ?? null) : null,
+    merge_commit_sha: merged ? (response.merge_commit_sha ?? null) : null,
     closed_at: response.closed_at ?? null,
     checkedAt: response.fetched_at ?? now().toISOString(),
     relaySource: response.source,
@@ -137,11 +138,24 @@ export async function waitForTerminal(
   const target = options.target;
   const prTarget = target.kind === 'pr' ? { number: target.number } : { branch: target.branch };
   const abortController = new AbortController();
+  const seenNotices = new Set<string>();
+  const sharedLog = (line: string): void => {
+    if (
+      line.startsWith('gh-watcher: warning:') ||
+      line.startsWith('gh-watcher: relay data is stale')
+    ) {
+      if (seenNotices.has(line)) {
+        return;
+      }
+      seenNotices.add(line);
+    }
+    log(line);
+  };
   const prSession = new RelaySession({
     baseUrl: options.eventsUrl,
     fetchFn: deps.fetchFn,
     sleep: deps.sleep,
-    log: deps.log,
+    log: sharedLog,
     now: deps.now,
     deadline,
     signal: abortController.signal,
@@ -150,7 +164,7 @@ export async function waitForTerminal(
     baseUrl: options.eventsUrl,
     fetchFn: deps.fetchFn,
     sleep: deps.sleep,
-    log: deps.log,
+    log: sharedLog,
     now: deps.now,
     deadline,
     signal: abortController.signal,
@@ -215,6 +229,9 @@ export async function waitForTerminal(
         waitSeconds,
         options.jobs === true,
       );
+      if (abortController.signal.aborted) {
+        return timeout(lastStatusReport);
+      }
       const report = snapshotToReport(options.repo, target, snapshot);
       lastStatusReport = report;
       if (isTerminal(report)) {

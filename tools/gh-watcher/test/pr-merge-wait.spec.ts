@@ -226,6 +226,7 @@ describe('PR merge and close wake-up in waitForTerminal', () => {
           prStatus(3, {
             state: 'closed',
             closed_at: '2026-01-01T00:06:00Z',
+            merge_commit_sha: MERGE_SHA,
           }),
         ),
       status: () => {
@@ -242,6 +243,9 @@ describe('PR merge and close wake-up in waitForTerminal', () => {
     if (result.kind === 'pr_ended') {
       expect(result.pr.state).toBe('closed');
       expect(result.pr.closed_at).toBe('2026-01-01T00:06:00Z');
+      expect(result.pr.merged_at).toBeNull();
+      expect(result.pr.merged_by).toBeNull();
+      expect(result.pr.merge_commit_sha).toBeNull();
     }
     expect(relay.urls.map((url) => url.pathname)).toEqual(['/api/pr-status']);
   });
