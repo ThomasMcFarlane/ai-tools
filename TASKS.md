@@ -93,9 +93,7 @@ A price comparison agent CLI (`agents/shopper`) on a shared `@ai-tools/agent-kit
 
 
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
-
 |---|---|---|---|---|---|---|---|
-
 | 26 | Shopper agent, adapters, watches and skill | done | claude | shopper-agent | | 2026-11-21 03:30 ICT | Merged in https://github.com/ThomasMcFarlane/ai-tools/pull/95 and #96 (threshold fix)<br>Released shopper-v0.1.0 and v0.1.1, installed on hq0<br>Skill in shared-skills 0.3.2 (ThomasMcFarlane/.ais#131), all identities updated<br>bnn and shopee-th need the user browser; AliExpress item pages block headless<br>Facebook Marketplace adapter in https://github.com/ThomasMcFarlane/ai-tools/pull/97, released shopper-v0.2.0, skill in shared-skills 0.3.3 |
 
 ## 11. gh-watcher run-scoped waits
@@ -104,4 +102,10 @@ ETA: 2026-12-04 18:00 ICT
 | ID | Task | Status | Owner | Branch | Depends | ETA | Notes |
 |---|---|---|---|---|---|---|---|
 | 27 | Make `wait --run` and `status --run` report only the named run | todo | | | | 2026-12-04 18:00 ICT | 27 Nov: `wait --run 45865331004` (DynacomSolutions/.cluster image build, green) exited 1 with failedSteps of Validate run 45865331092 on the same commit.<br>`status --run` returns target kind run but every run of the commit and their aggregate state.<br>The AIS rule tells agents to follow post-merge runs with `--run`, so this gives false failures. |
-| 29 | gh-watcher wait reports success while a re-run is in progress | todo | | | | 2026-12-04 18:00 ICT | 30 Nov 06:26 ICT: rerun-failed-jobs on a run of the cluster repo (run 46321879530, attempt 2).<br>`wait --run` returned success at once (runsCount 1, checksCount 0, source relay, relaySource webhook).<br>`wait --commit` also returned success with runs [].<br>REST read at 06:27 ICT: Helm lint job in_progress; it passed about 06:47 ICT.<br>Likely cause: relay keeps attempt 1 completion and ignores run_attempt.<br>Expected: wait for the newest attempt. |
+| 29 | gh-watcher wait reports success while a re-run is in progress | todo | | | | 2026-12-04 18:00 ICT | [Task 11.29 details](#task-11-29-details). |
+
+## Historical task details
+
+### Task 11.29 details
+
+30 Nov 06:26 ICT: rerun-failed-jobs on a run of the cluster repo (run 46321879530, attempt 2).<br>`wait --run` returned success at once (runsCount 1, checksCount 0, source relay, relaySource webhook).<br>`wait --commit` also returned success with runs [].<br>REST read at 06:27 ICT: Helm lint job in_progress; it passed about 06:47 ICT.<br>Likely cause: relay keeps attempt 1 completion and ignores run_attempt.<br>Expected: wait for the newest attempt.
