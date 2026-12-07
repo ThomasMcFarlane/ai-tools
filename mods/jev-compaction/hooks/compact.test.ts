@@ -973,7 +973,10 @@ describe('a row marked in the same pass is never folded', () => {
       const shrink = { words: false, skip: () => false, drops: new Map(), narration: { maxChars: 2000 } }
       const out = applyDecisions(messages, tools, new Map([[3, action]]), 300, counts, shrink)
       expect(out.some((m) => m.text.includes('short note'))).toBe(false)
-      expect(out.filter((m) => m.role === 'assistant').slice(0, 3).map((m) => m.text)).toEqual(['[jev dropped Bash: cmd a]', expect.not.stringContaining('[jev dropped'), '[jev dropped Bash: cmd b]'])
+      const rows = out.filter((m) => m.role === 'assistant').slice(0, 3).map((m) => m.text)
+      expect(rows[0]).toBe('[jev dropped Bash: cmd a]')
+      expect(rows[1]).not.toContain('[jev dropped')
+      expect(rows[2]).toBe('[jev dropped Bash: cmd b]')
       expect(counts.narrationsMerged ?? 0).toBe(0)
       expect(counts.stubbed + counts.abridged).toBe(1)
     })
