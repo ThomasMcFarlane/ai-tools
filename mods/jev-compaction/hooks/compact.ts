@@ -346,6 +346,8 @@ export function applyDecisions(
   // How many note-only messages each run entry stands for, and the short narration rows (with their own drops, if any).
   const noteCount = new Map<Message, number>()
   const narr = new Map<Message, Tally | undefined>()
+  // Narration rows that carry their own dropped calls (no tool use left): they count as notes in a run.
+  const textCalls = new Set<Message>()
   const edited = shrink?.narration ? editedPaths(messages) : []
   messages.forEach((message, index) => {
     const dropped = (id: string) => tools.get(id) === 'drop_call'
@@ -390,7 +392,7 @@ export function applyDecisions(
       index < messages.length - NARRATION_RECENT &&
       !shrink.skip(index, 'assistant') &&
       !hasNote(message.text) &&
-      isShortNarration(text.replace(tally ? tallyNote(tally) : '', ''), shrink.narration.maxChars, edited)
+      isShortNarration(message.text, shrink.narration.maxChars, edited)
     if (unchanged) {
       out.push(message)
       if (narrates) narr.set(message, undefined)
@@ -414,45 +416,52 @@ export function applyDecisions(
       }
       noteOnly.set(rebuilt, tally)
       noteCount.set(rebuilt, 1)
-    } else if (narrates) narr.set(rebuilt, tally)
+    } else if (narrates) {
+      narr.set(rebuilt, tally)
+      if (tally) textCalls.add(rebuilt)
+    }
     out.push(rebuilt)
   })
-  return shrink?.narration ? foldNarration(out, noteOnly, noteCount, narr, counts) : out
+  return shrink?.narration ? foldNarration(out, noteOnly, noteCount, narr, textCalls, counts) : out
 }
 
 /**
- * Folds a run of drop notes with short narration rows between them into one note in the first note message:
- * `[jev dropped 20 calls: Bash ×20; 19 short notes omitted]`. A run starts and ends at a note-only message
- * (a narration row at either end stays) and needs at least two of them. Idempotent: the folded note is
- * not a note-only message of a later run.
+ * Folds a run of drop notes with short narration rows between them into one note in the first row of the run:
+ * `[jev dropped 20 calls: Bash ×20; 19 short notes omitted]`. A run starts and ends at an anchor row: a
+ * note-only message, or a short narration row that carries its own dropped calls (text plus note, no tool
+ * use left). It needs at least two notes. The narration of every later row is removed and counted. The first
+ * row of a run keeps its own narration text, as a narration row before a run stays: its note becomes the folded
+ * note. Idempotent: a folded row holds a note, so it is no anchor of a later run.
  */
 function foldNarration(
   out: Message[],
   noteOnly: ReadonlyMap<Message, Tally>,
   noteCount: ReadonlyMap<Message, number>,
   narr: ReadonlyMap<Message, Tally | undefined>,
+  textCalls: ReadonlySet<Message>,
   counts?: ApplyCounts,
 ): Message[] {
+  const anchor = (m: Message) => noteOnly.has(m) || textCalls.has(m)
   const result: Message[] = []
   let i = 0
   while (i < out.length) {
     const first = out[i]!
-    if (!noteOnly.has(first)) {
+    if (!anchor(first)) {
       result.push(first)
       i++
       continue
     }
     let last = i
-    for (let j = i + 1; j < out.length && (noteOnly.has(out[j]!) || narr.has(out[j]!)); j++) if (noteOnly.has(out[j]!)) last = j
+    for (let j = i + 1; j < out.length && (anchor(out[j]!) || narr.has(out[j]!)); j++) if (anchor(out[j]!)) last = j
     const run = out.slice(i, last + 1)
     i = last + 1
-    const notes = run.reduce((sum, m) => sum + (noteCount.get(m) ?? 0), 0)
-    const omitted = run.filter((m) => narr.has(m)).length
-    if (notes < 2 || omitted === 0) {
+    const notes = run.reduce((sum, m) => sum + (noteCount.get(m) ?? (textCalls.has(m) ? 1 : 0)), 0)
+    const omitted = run.filter((m, k) => narr.has(m) && (k > 0 || !textCalls.has(m))).length
+    if (notes < 2 || run.length < 2) {
       result.push(...run)
       continue
     }
-    const base = noteOnly.get(first)!
+    const base = (noteOnly.get(first) ?? narr.get(first))!
     const total: Tally = { n: base.n, tools: new Map(base.tools), single: base.single }
     for (const m of run.slice(1)) {
       const t = noteOnly.get(m) ?? narr.get(m)
@@ -460,7 +469,7 @@ function foldNarration(
       for (const [tool, k] of t.tools) total.tools.set(tool, (total.tools.get(tool) ?? 0) + k)
       total.n += t.n
     }
-    result.push({ ...first, text: tallyNote(total, omitted) })
+    result.push({ ...first, text: first.text.slice(0, first.text.length - tallyNote(base).length) + tallyNote(total, omitted) })
     if (counts) counts.narrationsMerged = (counts.narrationsMerged ?? 0) + omitted
   }
   return result
