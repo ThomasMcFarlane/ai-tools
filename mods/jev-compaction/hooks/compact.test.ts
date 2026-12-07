@@ -823,3 +823,161 @@ describe('merging notes across short narration rows', () => {
     expect(compressWords(`Done. ${note} Next.`)).toContain(note)
   })
 })
+
+describe('folding rows that carry narration and a dropped call', () => {
+  // One assistant row: narration text and one call, then the result row.
+  const pair = (text: string, id: string, tool = 'Bash'): Message[] => [
+    assistant(text, { toolUses: [{ tool_use_id: id, tool, input: { command: `cmd ${id}` }, text: 'r' }] }),
+    user('', { toolResults: [{ tool_use_id: id, text: 'r', isError: false }] }),
+  ]
+  const rest = (): Message[] => Array.from({ length: 30 }, (_, i) => [assistant(`plain ${i}`), user(`ask ${i}`)]).flat()
+  const run = (middle: Message[], ids: string[], narration: { maxChars: number } | null = { maxChars: 400 }, after: Message[] = rest()) => {
+    const messages = [user('go'), ...middle, ...after]
+    const counts: { truncated: number; dropped: number; abridged: number; stubbed: number; narrationsMerged?: number } = { truncated: 0, dropped: 0, abridged: 0, stubbed: 0 }
+    const shrink = { words: false, skip: () => false, drops: new Map(), ...(narration ? { narration } : {}) }
+    const tools = new Map(ids.map((id) => [id, 'drop_call' as const]))
+    const out = applyDecisions(messages, tools, new Map(), 300, counts, shrink)
+    return { out, counts, messages, tools, shrink }
+  }
+  const texts = (out: Message[], from: number, to: number) => out.filter((m) => m.role === 'assistant').slice(from, to).map((m) => m.text)
+  // A, X, C, D: X carries the text under test. A and X stay apart, C and D fold into one note.
+  const withText = (text: string) => [...pair('first step', 'a'), ...pair(text, 'x'), ...pair('third step', 'c'), ...pair('fourth step', 'd')]
+  const ids = ['a', 'x', 'c', 'd']
+
+  test('the owner shape: 20 rows of narration plus one dropped Bash call make one note', () => {
+    const middle = Array.from({ length: 20 }, (_, i) => pair(`I am checking step ${i}`, `c${i}`)).flat()
+    const { out, counts } = run(middle, Array.from({ length: 20 }, (_, i) => `c${i}`))
+    expect(out[1]?.text).toBe('I am checking step 0\n[jev dropped 20 calls: Bash ×20; 19 short notes omitted]')
+    expect(out.length).toBe(1 + 1 + 60)
+    expect(out.some((m) => m.text.includes('I am checking step 1'))).toBe(false)
+    expect(counts.dropped).toBe(20)
+    expect(counts.narrationsMerged).toBe(19)
+  })
+
+  test('a mixed run counts every tool', () => {
+    const { out } = run([...pair('one', 'a'), ...pair('two', 'b', 'Read'), ...pair('three', 'c', 'Grep')], ['a', 'b', 'c'])
+    expect(out[1]?.text).toBe('one\n[jev dropped 3 calls: Bash ×1, Read ×1, Grep ×1; 2 short notes omitted]')
+  })
+
+  test('the first row of a run keeps its own narration, as a narration row at the start does', () => {
+    const { out } = run([...pair('first words', 'a'), ...pair('second words', 'b')], ['a', 'b'])
+    expect(out[1]?.text).toBe('first words\n[jev dropped 2 calls: Bash ×2; 1 short note omitted]')
+  })
+
+  test('note-only rows, narration rows and text-plus-call rows fold together', () => {
+    const { out, counts } = run([...pair('', 'a'), assistant('plain words'), ...pair('call words', 'b'), ...pair('', 'c')], ['a', 'b', 'c'])
+    expect(out[1]?.text).toBe('[jev dropped 3 calls: Bash ×3; 2 short notes omitted]')
+    expect(counts.narrationsMerged).toBe(2)
+  })
+
+  test('without the narration option each row keeps its text and its own note', () => {
+    const { out } = run([...pair('first words', 'a'), ...pair('second words', 'b')], ['a', 'b'], null)
+    expect(out.slice(1, 3).map((m) => m.text)).toEqual(['first words\n[jev dropped Bash: cmd a]', 'second words\n[jev dropped Bash: cmd b]'])
+  })
+
+  for (const [name, text] of [
+    ['a failure word', 'the build failed with an error'],
+    ['a pull request URL', 'opened https://github.com/o/r/pull/12 for review'],
+    ['a question', 'Which file next?'],
+    ['an instruction word', 'We never push to main'],
+    ['do not', 'do not touch the lock file'],
+  ] as const)
+    test(`${name} keeps the row and breaks the run`, () => {
+      const { out } = run(withText(text), ids)
+      expect(texts(out, 0, 3)).toEqual([
+        'first step\n[jev dropped Bash: cmd a]',
+        `${text}\n[jev dropped Bash: cmd x]`,
+        'third step\n[jev dropped 2 calls: Bash ×2; 1 short note omitted]',
+      ])
+    })
+
+  test('the path of an edited file keeps the row', () => {
+    const edit = assistant('', { toolUses: [{ tool_use_id: 'e', tool: 'Edit', input: { file_path: '/src/app/main.ts' }, text: 'r' }] })
+    const editResult = user('', { toolResults: [{ tool_use_id: 'e', text: 'r', isError: false }] })
+    const { out } = run([...withText('now changing /src/app/main.ts again'), edit, editResult], ids)
+    expect(out.map((m) => m.text)).toContain('now changing /src/app/main.ts again\n[jev dropped Bash: cmd x]')
+  })
+
+  test('a row over narrationMaxChars keeps its text and breaks the run', () => {
+    const over = 'x'.repeat(401)
+    const { out } = run(withText(over), ids)
+    expect(out.map((m) => m.text)).toContain(`${over}\n[jev dropped Bash: cmd x]`)
+    expect(run(withText('x'.repeat(400)), ids).out[1]?.text).toContain('3 short notes omitted')
+  })
+
+  test('the newest 50 messages are the boundary: index len-51 folds, index len-50 stays', () => {
+    const tail = (n: number): Message[] => Array.from({ length: n }, (_, i) => user(`later ${i}`))
+    // The row under test sits at index 4 (go, a, result, x, result): its index is 3.
+    const old = run([...pair('first step', 'a'), ...pair('older row', 'x')], ['a', 'x'], { maxChars: 400 }, tail(49))
+    expect(old.messages.length - 3).toBe(51)
+    expect(old.out[1]?.text).toBe('first step\n[jev dropped 2 calls: Bash ×2; 1 short note omitted]')
+    const edge = run([...pair('first step', 'a'), ...pair('edge row', 'x')], ['a', 'x'], { maxChars: 400 }, tail(48))
+    expect(edge.messages.length - 3).toBe(50)
+    expect(edge.out.slice(1, 3).map((m) => m.text)).toEqual(['first step\n[jev dropped Bash: cmd a]', 'edge row\n[jev dropped Bash: cmd x]'])
+  })
+
+  test('a row that keeps a tool use breaks the run', () => {
+    const keeper = assistant('checking', {
+      toolUses: [
+        { tool_use_id: 'x', tool: 'Bash', input: { command: 'cmd x' }, text: 'r' },
+        { tool_use_id: 'k', tool: 'Read', input: { file_path: '/x' }, text: 'r' },
+      ],
+    })
+    const results = user('', { toolResults: [{ tool_use_id: 'x', text: 'r', isError: false }, { tool_use_id: 'k', text: 'r', isError: false }] })
+    const { out } = run([...pair('first step', 'a'), keeper, results, ...pair('third step', 'c'), ...pair('fourth step', 'd')], ['a', 'x', 'c', 'd'])
+    expect(texts(out, 0, 3)).toEqual(['first step\n[jev dropped Bash: cmd a]', 'checking\n[jev dropped Bash: cmd x]', 'third step\n[jev dropped 2 calls: Bash ×2; 1 short note omitted]'])
+    expect(out[2]?.toolUses.length).toBe(1)
+  })
+
+  test('a mutating call is never dropped, so its row breaks the run', () => {
+    const edit = assistant('editing now', { toolUses: [{ tool_use_id: 'e', tool: 'Edit', input: { file_path: '/src/z.ts' }, text: 'r' }] })
+    const editResult = user('', { toolResults: [{ tool_use_id: 'e', text: 'r', isError: false }] })
+    const { out } = run([...pair('first step', 'a'), edit, editResult, ...pair('third step', 'c'), ...pair('fourth step', 'd')], ['a', 'c', 'd'])
+    expect(texts(out, 0, 3)).toEqual(['first step\n[jev dropped Bash: cmd a]', 'editing now', 'third step\n[jev dropped 2 calls: Bash ×2; 1 short note omitted]'])
+    expect(out[2]?.toolUses[0]?.tool).toBe('Edit')
+  })
+
+  test('running the fold twice changes nothing more', () => {
+    const middle = Array.from({ length: 6 }, (_, i) => pair(`checking ${i}`, `c${i}`)).flat()
+    const first = run(middle, Array.from({ length: 6 }, (_, i) => `c${i}`))
+    const again = applyDecisions(first.out, new Map(), new Map(), 300, undefined, first.shrink)
+    expect(again.map((m) => m.text)).toEqual(first.out.map((m) => m.text))
+    expect(first.out[1]?.text).toBe('checking 0\n[jev dropped 6 calls: Bash ×6; 5 short notes omitted]')
+  })
+
+  test('the verification gate still holds: PR URLs, newest questions, pairs and the first message survive', () => {
+    const middle = [...pair('opened https://github.com/o/r/pull/7', 'p'), ...Array.from({ length: 5 }, (_, i) => pair(`step ${i}`, `c${i}`)).flat()]
+    const after = [...rest(), assistant('Shall I deploy now?'), user('wait')]
+    const { out, messages } = run(middle, ['p', 'c0', 'c1', 'c2', 'c3', 'c4'], { maxChars: 400 }, after)
+    expect(out[0]).toBe(messages[0])
+    expect(out.map((m) => m.text).join('\n')).toContain('https://github.com/o/r/pull/7')
+    expect(out.slice(-2).map((m) => m.text)).toEqual(['Shall I deploy now?', 'wait'])
+    expect(pairsIntact(out)).toBe(true)
+    expect(out.filter((m) => m.text.includes('short note')).length).toBe(1)
+  })
+})
+
+describe('a row marked in the same pass is never folded', () => {
+  const bashCall = (id: string): Message[] => [
+    assistant('', { toolUses: [{ tool_use_id: id, tool: 'Bash', input: { command: `cmd ${id}` }, text: 'r' }] }),
+    user('', { toolResults: [{ tool_use_id: id, text: 'r', isError: false }] }),
+  ]
+  const rest = (): Message[] => Array.from({ length: 30 }, (_, i) => [assistant(`plain ${i}`), user(`ask ${i}`)]).flat()
+  // An abridge only shortens text above 1100 characters, so that row is longer.
+  for (const [action, size] of [['stub', 660], ['abridge', 1300]] as const)
+    test(`a ${size}-character clean row set to ${action} stays out of the fold`, () => {
+      const row = 'a'.repeat(size)
+      const messages = [user('go'), ...bashCall('a'), assistant(row), ...bashCall('b'), ...rest()]
+      const counts: { truncated: number; dropped: number; abridged: number; stubbed: number; narrationsMerged?: number } = { truncated: 0, dropped: 0, abridged: 0, stubbed: 0 }
+      const tools = new Map([['a', 'drop_call' as const], ['b', 'drop_call' as const]])
+      const shrink = { words: false, skip: () => false, drops: new Map(), narration: { maxChars: 2000 } }
+      const out = applyDecisions(messages, tools, new Map([[3, action]]), 300, counts, shrink)
+      expect(out.some((m) => m.text.includes('short note'))).toBe(false)
+      const rows = out.filter((m) => m.role === 'assistant').slice(0, 3).map((m) => m.text)
+      expect(rows[0]).toBe('[jev dropped Bash: cmd a]')
+      expect(rows[1]).not.toContain('[jev dropped')
+      expect(rows[2]).toBe('[jev dropped Bash: cmd b]')
+      expect(counts.narrationsMerged ?? 0).toBe(0)
+      expect(counts.stubbed + counts.abridged).toBe(1)
+    })
+})
