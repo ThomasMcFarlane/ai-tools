@@ -31,6 +31,8 @@ export type Config = {
   textCompression: boolean
   sentenceKeepThreshold: number
   maxSentenceDropRatio: number
+  mergeShortNarration: boolean
+  narrationMaxChars: number
   compressOnEntry: boolean
   entryUser: boolean
   entryAssistant: boolean
@@ -75,6 +77,8 @@ export const DEFAULTS: Config = {
   textCompression: true,
   sentenceKeepThreshold: 0.35,
   maxSentenceDropRatio: 0.7,
+  mergeShortNarration: true,
+  narrationMaxChars: 400,
   compressOnEntry: true,
   entryUser: false,
   entryAssistant: false,

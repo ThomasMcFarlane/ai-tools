@@ -31,6 +31,8 @@ export const DEFAULT_OPTIONS: Options = {
   textCompression: true,
   sentenceKeepThreshold: 0.35,
   maxSentenceDropRatio: 0.7,
+  mergeShortNarration: true,
+  narrationMaxChars: 400,
 }
 
 /** A score this close to a threshold is asked again instead of reused. */
@@ -53,9 +55,9 @@ export function resolveOptions(options: Partial<Options> = {}): Options {
     const value = options[key]
     if (key === 'goal') {
       if (typeof value === 'string') out.goal = value
-    } else if (key === 'textCompression') {
-      if (typeof value === 'boolean') out.textCompression = value
-    } else if (typeof value === 'number' && Number.isFinite(value)) out[key as Exclude<keyof Options, 'goal' | 'textCompression'>] = Math.max(0, value)
+    } else if (key === 'textCompression' || key === 'mergeShortNarration') {
+      if (typeof value === 'boolean') out[key] = value
+    } else if (typeof value === 'number' && Number.isFinite(value)) out[key as Exclude<keyof Options, 'goal' | 'textCompression' | 'mergeShortNarration'>] = Math.max(0, value)
   }
   out.maxSentenceDropRatio = Math.min(1, out.maxSentenceDropRatio)
   out.preserveRecentMessages = Math.floor(out.preserveRecentMessages)
@@ -224,6 +226,8 @@ export type Shrink = {
   skip: (index: number, role: 'user' | 'assistant') => boolean
   /** Sentence segments to drop per message index, with the segment count they were planned on. */
   drops: ReadonlyMap<number, { count: number; drop: ReadonlySet<number> }>
+  /** Set to merge drop notes across short narration rows (see `foldNarration`). */
+  narration?: { maxChars: number }
 }
 
 type Rewritten = { text: string; abridged: boolean; stubbed: boolean; sentences: number; wordChars: number }
@@ -285,8 +289,38 @@ function tallyOf(calls: readonly { tool: string; input: Record<string, unknown> 
   return { n: calls.length, tools, single: first ? `[jev dropped ${first.tool}: ${noteHead(first.tool, first.input)}]` : '' }
 }
 
-const tallyNote = (t: Tally) =>
-  t.n === 1 ? t.single : `[jev dropped ${t.n} calls: ${[...t.tools].map(([tool, k]) => `${tool} ×${k}`).join(', ')}]`
+const tallyNote = (t: Tally, omitted = 0) => {
+  const base = t.n === 1 ? t.single : `[jev dropped ${t.n} calls: ${[...t.tools].map(([tool, k]) => `${tool} ×${k}`).join(', ')}]`
+  return omitted > 0 ? `${base.slice(0, -1)}; ${omitted} short ${omitted === 1 ? 'note' : 'notes'} omitted]` : base
+}
+
+/** Short assistant rows are never merged inside the newest messages (the verification gate looks at the newest 50). */
+export const NARRATION_RECENT = 50
+const INSTRUCTION = /\b(must|should|never|always|required|do not|don't|don’t)\b/i
+const PULL_URL = /\/pull\/\d+/
+
+/** Paths that mutating tool calls touched anywhere in the history. */
+function editedPaths(messages: readonly Message[]): string[] {
+  const paths = new Set<string>()
+  for (const m of messages)
+    for (const t of m.toolUses) {
+      if (!isMutating(t.tool)) continue
+      for (const key of ['file_path', 'path', 'notebook_path']) {
+        const v = t.input[key]
+        if (typeof v === 'string' && v !== '') paths.add(v)
+      }
+    }
+  return [...paths]
+}
+
+/** A short narration row may be folded into a run of drop notes: no failure, link, edited path, question or instruction. */
+export function isShortNarration(text: string, maxChars: number, edited: readonly string[]): boolean {
+  const t = text.trim()
+  if (t === '' || t.length > maxChars || hasNote(t)) return false
+  if (SIGNAL_LINES.test(t) || PULL_URL.test(t) || INSTRUCTION.test(t)) return false
+  if (t.split('\n').some((line) => line.trimEnd().endsWith('?'))) return false
+  return !edited.some((path) => t.includes(path))
+}
 
 /**
  * Rebuilds the conversation. A dropped call leaves a one-line note in its assistant message and
@@ -305,6 +339,10 @@ export function applyDecisions(
   const out: Message[] = []
   // Rebuilt assistant messages that hold nothing but a drop note; runs of them collapse into the first.
   const noteOnly = new Map<Message, Tally>()
+  // How many note-only messages each run entry stands for, and the short narration rows (with their own drops, if any).
+  const noteCount = new Map<Message, number>()
+  const narr = new Map<Message, Tally | undefined>()
+  const edited = shrink?.narration ? editedPaths(messages) : []
   messages.forEach((message, index) => {
     const dropped = (id: string) => tools.get(id) === 'drop_call'
     const rewritten = rewriteText(message, texts.get(index), index, shrink)
@@ -338,8 +376,20 @@ export function applyDecisions(
       toolUses.length === message.toolUses.length &&
       toolResults.length === (message.toolResults ?? []).length &&
       toolResults.every((r, i) => r === message.toolResults?.[i])
+    // A short narration row: assistant text only, nothing left to call, in the old part of the history.
+    const narrates =
+      shrink?.narration !== undefined &&
+      message.role === 'assistant' &&
+      toolUses.length === 0 &&
+      toolResults.length === 0 &&
+      (message.toolResults ?? []).length === 0 &&
+      index < messages.length - NARRATION_RECENT &&
+      !shrink.skip(index, 'assistant') &&
+      !hasNote(message.text) &&
+      isShortNarration(text.replace(tally ? tallyNote(tally) : '', ''), shrink.narration.maxChars, edited)
     if (unchanged) {
       out.push(message)
+      if (narrates) narr.set(message, undefined)
       return
     }
     if (text.trim().length === 0 && toolUses.length === 0 && toolResults.length === 0) return
@@ -354,13 +404,62 @@ export function applyDecisions(
         out[out.length - 1] = { ...prev, text: tallyNote(run) }
         noteOnly.set(out[out.length - 1], run)
         noteOnly.delete(prev)
+        noteCount.set(out[out.length - 1], (noteCount.get(prev) ?? 1) + 1)
+        noteCount.delete(prev)
         return
       }
       noteOnly.set(rebuilt, tally)
-    }
+      noteCount.set(rebuilt, 1)
+    } else if (narrates) narr.set(rebuilt, tally)
     out.push(rebuilt)
   })
-  return out
+  return shrink?.narration ? foldNarration(out, noteOnly, noteCount, narr, counts) : out
+}
+
+/**
+ * Folds a run of drop notes with short narration rows between them into one note in the first note message:
+ * `[jev dropped 20 calls: Bash ×20; 19 short notes omitted]`. A run starts and ends at a note-only message
+ * (a narration row at either end stays) and needs at least two of them. Idempotent: the folded note is
+ * not a note-only message of a later run.
+ */
+function foldNarration(
+  out: Message[],
+  noteOnly: ReadonlyMap<Message, Tally>,
+  noteCount: ReadonlyMap<Message, number>,
+  narr: ReadonlyMap<Message, Tally | undefined>,
+  counts?: ApplyCounts,
+): Message[] {
+  const result: Message[] = []
+  let i = 0
+  while (i < out.length) {
+    const first = out[i]!
+    if (!noteOnly.has(first)) {
+      result.push(first)
+      i++
+      continue
+    }
+    let last = i
+    for (let j = i + 1; j < out.length && (noteOnly.has(out[j]!) || narr.has(out[j]!)); j++) if (noteOnly.has(out[j]!)) last = j
+    const run = out.slice(i, last + 1)
+    i = last + 1
+    const notes = run.reduce((sum, m) => sum + (noteCount.get(m) ?? 0), 0)
+    const omitted = run.filter((m) => narr.has(m)).length
+    if (notes < 2 || omitted === 0) {
+      result.push(...run)
+      continue
+    }
+    const base = noteOnly.get(first)!
+    const total: Tally = { n: base.n, tools: new Map(base.tools), single: base.single }
+    for (const m of run.slice(1)) {
+      const t = noteOnly.get(m) ?? narr.get(m)
+      if (!t) continue
+      for (const [tool, k] of t.tools) total.tools.set(tool, (total.tools.get(tool) ?? 0) + k)
+      total.n += t.n
+    }
+    result.push({ ...first, text: tallyNote(total, omitted) })
+    if (counts) counts.narrationsMerged = (counts.narrationsMerged ?? 0) + omitted
+  }
+  return result
 }
 
 /** Characters of text, tool input and tool output a message holds. */
@@ -549,7 +648,7 @@ export async function compact(
   const skip = (index: number, role: 'user' | 'assistant') =>
     isPinned(index, messages.length, opts.preserveRecentMessages) || run.protect?.indexes.has(index) === true || (role === 'user' && run.protect?.noUserText === true)
   const counts: ApplyCounts = { truncated: 0, dropped: 0, abridged: 0, stubbed: 0, sentences: 0, wordChars: 0 }
-  const out = applyDecisions(messages, tools, textActions, opts.truncateHeadChars, counts, { words: opts.textCompression, skip, drops })
+  const out = applyDecisions(messages, tools, textActions, opts.truncateHeadChars, counts, { words: opts.textCompression, skip, drops, ...(opts.mergeShortNarration ? { narration: { maxChars: opts.narrationMaxChars } } : {}) })
   const candidates = calls.filter((c) => !c.pinned).length
   const stats = {
     toolsKept: candidates - counts.truncated - counts.dropped,
@@ -560,6 +659,7 @@ export async function compact(
     textsStubbed: counts.stubbed,
     sentencesDropped: counts.sentences ?? 0,
     wordCharsSaved: counts.wordChars ?? 0,
+    narrationsMerged: counts.narrationsMerged ?? 0,
   }
   const result: CompactStats = {
     messagesBefore: messages.length,

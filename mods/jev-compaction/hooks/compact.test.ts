@@ -665,3 +665,142 @@ describe('cuts never split a surrogate pair', () => {
     }
   })
 })
+
+describe('merging notes across short narration rows', () => {
+  const bashCall = (id: string, tool = 'Bash'): Message[] => [
+    assistant('', { toolUses: [{ tool_use_id: id, tool, input: { command: `cmd ${id}` }, text: 'r' }] }),
+    user('', { toolResults: [{ tool_use_id: id, text: 'r', isError: false }] }),
+  ]
+  // 60 plain rows after the run, so the run sits outside the newest 50 messages.
+  const rest = (): Message[] => Array.from({ length: 30 }, (_, i) => [assistant(`plain ${i}`), user(`ask ${i}`)]).flat()
+  const run = (middle: Message[], ids: string[], narration: { maxChars: number } | null = { maxChars: 400 }, after: Message[] = rest()) => {
+    const messages = [user('go'), ...middle, ...after]
+    const counts: { truncated: number; dropped: number; abridged: number; stubbed: number; narrationsMerged?: number } = { truncated: 0, dropped: 0, abridged: 0, stubbed: 0 }
+    const shrink = { words: false, skip: () => false, drops: new Map(), ...(narration ? { narration } : {}) }
+    const tools = new Map(ids.map((id) => [id, 'drop_call' as const]))
+    const out = applyDecisions(messages, tools, new Map(), 300, counts, shrink)
+    return { out, counts, messages, tools, shrink }
+  }
+  // note, narration, note
+  const sandwich = (narration: Message, tool = 'Bash') => [...bashCall('a'), narration, ...bashCall('b', tool)]
+  const merged = (out: Message[]) => out.filter((m) => m.text.includes('short note'))
+
+  test('the owner shape: 20 pairs of narration and one dropped Bash call make one note', () => {
+    const middle = Array.from({ length: 20 }, (_, i) => [assistant(`I am checking step ${i}`), ...bashCall(`c${i}`)]).flat()
+    const { out, counts } = run(middle, Array.from({ length: 20 }, (_, i) => `c${i}`))
+    expect(out[1]?.text).toBe('I am checking step 0')
+    expect(out[2]?.text).toBe('[jev dropped 20 calls: Bash ×20; 19 short notes omitted]')
+    expect(out.slice(0, 3).length).toBe(3)
+    expect(out.length).toBe(1 + 1 + 1 + 60)
+    expect(counts.dropped).toBe(20)
+    expect(counts.narrationsMerged).toBe(19)
+  })
+
+  test('a mixed run counts every tool', () => {
+    const { out } = run(sandwich(assistant('looking at the next file'), 'Read'), ['a', 'b'])
+    expect(out[1]?.text).toBe('[jev dropped 2 calls: Bash ×1, Read ×1; 1 short note omitted]')
+  })
+
+  test('without the narration option the rows stay as they are', () => {
+    const { out } = run(sandwich(assistant('looking at the next file')), ['a', 'b'], null)
+    expect(out.slice(1, 4).map((m) => m.text)).toEqual(['[jev dropped Bash: cmd a]', 'looking at the next file', '[jev dropped Bash: cmd b]'])
+  })
+
+  test('a narration row at either end of the run stays', () => {
+    const middle = [assistant('first'), ...sandwich(assistant('middle')), assistant('last')]
+    const { out } = run(middle, ['a', 'b'])
+    expect(out.slice(1, 4).map((m) => m.text)).toEqual(['first', '[jev dropped 2 calls: Bash ×2; 1 short note omitted]', 'last'])
+  })
+
+  test('a run of one note-only message is not merged', () => {
+    const { out } = run([...bashCall('a'), assistant('just text')], ['a'])
+    expect(out.slice(1, 3).map((m) => m.text)).toEqual(['[jev dropped Bash: cmd a]', 'just text'])
+  })
+
+  // One test for each of the rules (a) to (f).
+  test('(a) a row that keeps a tool call breaks the run', () => {
+    const keeper = assistant('checking', { toolUses: [{ tool_use_id: 'k', tool: 'Read', input: { file_path: '/x' }, text: 'r' }] })
+    const results = user('', { toolResults: [{ tool_use_id: 'k', text: 'r', isError: false }] })
+    const { out } = run([...bashCall('a'), keeper, results, ...bashCall('b')], ['a', 'b'])
+    expect(merged(out)).toEqual([])
+    expect(out.some((m) => m.toolUses.length === 1)).toBe(true)
+  })
+
+  test('(a) a row whose own calls were all dropped counts as a short row and shares its tally', () => {
+    const own = assistant('checking this', { toolUses: [{ tool_use_id: 'o', tool: 'Grep', input: { pattern: 'x' }, text: 'r' }] })
+    const results = user('', { toolResults: [{ tool_use_id: 'o', text: 'r', isError: false }] })
+    const { out } = run([...bashCall('a'), own, results, ...bashCall('b')], ['a', 'o', 'b'])
+    expect(out[1]?.text).toBe('[jev dropped 3 calls: Bash ×2, Grep ×1; 1 short note omitted]')
+  })
+
+  test('(b) a row over narrationMaxChars stays and splits the run', () => {
+    const { out } = run(sandwich(assistant('x'.repeat(401))), ['a', 'b'])
+    expect(merged(out)).toEqual([])
+    expect(run(sandwich(assistant('x'.repeat(400))), ['a', 'b']).out[1]?.text).toContain('1 short note omitted')
+    expect(run(sandwich(assistant('x'.repeat(40))), ['a', 'b'], { maxChars: 30 }).out.length).toBe(1 + 3 + 60)
+  })
+
+  for (const [name, text] of [
+    ['(c) failure words', 'the build failed with an error'],
+    ['(d) a pull request URL', 'opened https://github.com/o/r/pull/12 for review'],
+    ['(d) a question', 'Which file should I open next?'],
+    ['(d) an instruction', 'We never push to main'],
+    ['(d) an instruction with do not', 'do not touch the lock file'],
+  ] as const)
+    test(`${name} keep the row`, () => {
+      const { out } = run(sandwich(assistant(text)), ['a', 'b'])
+      expect(merged(out)).toEqual([])
+      expect(out.map((m) => m.text)).toContain(text)
+    })
+
+  test('(d) the path of an edited file keeps the row', () => {
+    const edit = assistant('', { toolUses: [{ tool_use_id: 'e', tool: 'Edit', input: { file_path: '/src/app/main.ts' }, text: 'r' }] })
+    const editResult = user('', { toolResults: [{ tool_use_id: 'e', text: 'r', isError: false }] })
+    const { out } = run([...bashCall('a'), assistant('now changing /src/app/main.ts again'), ...bashCall('b'), edit, editResult], ['a', 'b'])
+    expect(merged(out)).toEqual([])
+    expect(out.map((m) => m.text)).toContain('now changing /src/app/main.ts again')
+  })
+
+  test('(e) pinned and recent rows stay, and so do user rows', () => {
+    const pinned = run(sandwich(assistant('pinned row')), ['a', 'b'])
+    const skipAll = applyDecisions(pinned.messages, pinned.tools, new Map(), 300, undefined, { ...pinned.shrink, skip: (i: number) => i === 3, narration: { maxChars: 400 } })
+    expect(merged(skipAll)).toEqual([])
+    const recent = run(sandwich(assistant('recent row')), ['a', 'b'], { maxChars: 400 }, rest().slice(0, 40))
+    expect(merged(recent.out)).toEqual([])
+    const asUser = run(sandwich(user('user words')), ['a', 'b'])
+    expect(merged(asUser.out)).toEqual([])
+    expect(asUser.out.map((m) => m.text)).toContain('user words')
+  })
+
+  test('(f) a row already marked by a jev note stays', () => {
+    const { out } = run(sandwich(assistant('[… 40 sentences omitted by jev-compaction …]')), ['a', 'b'])
+    expect(merged(out)).toEqual([])
+  })
+
+  test('the verification gate still holds: PR URLs, newest questions, pairs and the first message survive', () => {
+    const middle = [
+      assistant('opened https://github.com/o/r/pull/7'),
+      ...Array.from({ length: 5 }, (_, i) => [assistant(`step ${i}`), ...bashCall(`c${i}`)]).flat(),
+    ]
+    const after = [...rest(), assistant('Shall I deploy now?'), user('wait')]
+    const { out, messages } = run(middle, ['c0', 'c1', 'c2', 'c3', 'c4'], { maxChars: 400 }, after)
+    expect(out[0]).toBe(messages[0])
+    expect(out.map((m) => m.text).join('\n')).toContain('https://github.com/o/r/pull/7')
+    expect(out.slice(-2).map((m) => m.text)).toEqual(['Shall I deploy now?', 'wait'])
+    expect(pairsIntact(out)).toBe(true)
+    expect(merged(out).length).toBe(1)
+  })
+
+  test('running the fold twice changes nothing more', () => {
+    const middle = Array.from({ length: 6 }, (_, i) => [assistant(`checking ${i}`), ...bashCall(`c${i}`)]).flat()
+    const first = run(middle, Array.from({ length: 6 }, (_, i) => `c${i}`))
+    const again = applyDecisions(first.out, new Map(), new Map(), 300, undefined, first.shrink)
+    expect(again.map((m) => m.text)).toEqual(first.out.map((m) => m.text))
+  })
+
+  test('the folded note is still protected from later cuts and recognised as a mod note', () => {
+    const note = '[jev dropped 20 calls: Bash ×20; 19 short notes omitted]'
+    expect(hasNote(note)).toBe(true)
+    expect(compressWords(`Done. ${note} Next.`)).toContain(note)
+  })
+})
