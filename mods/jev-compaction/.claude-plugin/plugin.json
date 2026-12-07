@@ -1,6 +1,6 @@
 {
   "name": "jev-compaction",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "author": {
     "name": "Thomas McFarlane"
   },
@@ -180,6 +180,21 @@
       "title": "Maximum sentences dropped",
       "description": "The largest share of one message's sentences that may be dropped (0 to 1).",
       "default": 0.7,
+      "required": false
+    },
+    "mergeShortNarration": {
+      "type": "boolean",
+      "title": "Merge notes across short text",
+      "description": "Show a long run of dropped-call notes as one note, even when short assistant narration rows sit between the notes. The short rows are removed.",
+      "default": true,
+      "required": false
+    },
+    "narrationMaxChars": {
+      "type": "number",
+      "title": "Short narration size (characters)",
+      "description": "An assistant row of at most this many characters, with no failure, link, edited path, question or instruction, counts as a short narration row.",
+      "default": 400,
+      "max": 2000,
       "required": false
     },
     "compressOnEntry": {

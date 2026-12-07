@@ -38,14 +38,14 @@ const TRANSCRIPT_CAP = 4096
 const BUDGET_STEP = 0.6
 const BUDGET_FLOOR = 0.15
 const BUDGET_GROWTH = 1.25
-const NO_STATS = { applied: 0, deferred: 0, fallbacks: 0, freedTokens: 0, requests: 0, sentencesDropped: 0, wordCharsSaved: 0, entryCharsSaved: 0 }
+const NO_STATS = { applied: 0, deferred: 0, fallbacks: 0, freedTokens: 0, requests: 0, sentencesDropped: 0, wordCharsSaved: 0, narrationsMerged: 0, entryCharsSaved: 0 }
 
 const k = (n: number) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
 function summary(r: CompactResult): string {
   const s = r.stats
-  return `tools kept ${s.toolsKept}, truncated ${s.resultsTruncated}, dropped ${s.callsDropped}; texts kept ${s.textsKept}, abridged ${s.textsAbridged}, stubbed ${s.textsStubbed}; ${s.sentencesDropped} sentences dropped, ${s.wordCharsSaved} chars saved by word compression; ${s.requests} Jev request(s)${s.abandoned > 0 ? `; ${s.abandoned} items unscored` : ''}`
+  return `tools kept ${s.toolsKept}, truncated ${s.resultsTruncated}, dropped ${s.callsDropped}; texts kept ${s.textsKept}, abridged ${s.textsAbridged}, stubbed ${s.textsStubbed}; ${s.sentencesDropped} sentences dropped, ${s.wordCharsSaved} chars saved by word compression${s.narrationsMerged > 0 ? `, ${s.narrationsMerged} short notes merged` : ''}; ${s.requests} Jev request(s)${s.abandoned > 0 ? `; ${s.abandoned} items unscored` : ''}`
 }
 
 let config: Config = DEFAULTS
@@ -524,7 +524,7 @@ async function settle(
   try {
     if (verdict.act === 'apply' && done) {
       const freed = done.tokensBefore - done.tokensAfter
-      await bump($, { applied: 1, freedTokens: freed, requests, sentencesDropped: done.result.stats.sentencesDropped, wordCharsSaved: done.result.stats.wordCharsSaved })
+      await bump($, { applied: 1, freedTokens: freed, requests, sentencesDropped: done.result.stats.sentencesDropped, wordCharsSaved: done.result.stats.wordCharsSaved, narrationsMerged: done.result.stats.narrationsMerged })
       lastApplied = done.tokensAfter
       measuring = done.estimate === undefined ? undefined : { ...done.estimate, before: done.tokensBefore, after: done.tokensAfter }
       notify($, `compacted ~${k(done.tokensBefore)} to ~${k(done.tokensAfter)} tokens (${summary(done.result)})`)
@@ -892,7 +892,7 @@ async function onCommand($: EngineInterface, args: string) {
       .join(', ')
     const { value: scale = 1 } = await $.state.get(BUDGET)
     return {
-      text: `jev-compaction: ${s.applied} applied, ${s.deferred} deferred, ${s.fallbacks} built-in fallbacks; ~${s.freedTokens} tokens freed; ${s.requests} Jev requests; failed Jev requests: ${failures || 'none'}${scale < 1 ? ` (request budget at ${Math.round(scale * 100)}% after a size limit)` : ''}; ${s.sentencesDropped} sentences dropped, ${s.wordCharsSaved} chars saved by word compression, ${s.entryCharsSaved} chars saved on entry`,
+      text: `jev-compaction: ${s.applied} applied, ${s.deferred} deferred, ${s.fallbacks} built-in fallbacks; ~${s.freedTokens} tokens freed; ${s.requests} Jev requests; failed Jev requests: ${failures || 'none'}${scale < 1 ? ` (request budget at ${Math.round(scale * 100)}% after a size limit)` : ''}; ${s.sentencesDropped} sentences dropped, ${s.wordCharsSaved} chars saved by word compression, ${s.narrationsMerged} short notes merged, ${s.entryCharsSaved} chars saved on entry`,
     }
   }
   if (word === 'now') {

@@ -13,6 +13,8 @@ export type Options = {
   textCompression: boolean
   sentenceKeepThreshold: number
   maxSentenceDropRatio: number
+  mergeShortNarration: boolean
+  narrationMaxChars: number
 }
 
 /** A tool call paired with its result by `tool_use_id`. */
@@ -71,6 +73,7 @@ export type CompactStats = {
   textsStubbed: number
   sentencesDropped: number
   wordCharsSaved: number
+  narrationsMerged: number
   abandoned: number
   failed: number
   pinned: number
@@ -111,4 +114,4 @@ export type Protect = {
   noUserText?: boolean
 }
 
-export type ApplyCounts = { truncated: number; dropped: number; abridged: number; stubbed: number; sentences?: number; wordChars?: number }
+export type ApplyCounts = { truncated: number; dropped: number; abridged: number; stubbed: number; sentences?: number; wordChars?: number; narrationsMerged?: number }
