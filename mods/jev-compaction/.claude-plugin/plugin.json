@@ -194,6 +194,7 @@
       "title": "Short narration size (characters)",
       "description": "An assistant row of at most this many characters, with no failure, link, edited path, question or instruction, counts as a short narration row.",
       "default": 400,
+      "max": 2000,
       "required": false
     },
     "compressOnEntry": {

@@ -148,7 +148,7 @@ All options have defaults and are set in the plugin's config menu.
 | `truncateHeadChars`                                                | 300                                  | Characters of a truncated tool result kept                  |
 | `textCompression`                                                  | true                                 | Compress old text in a compaction (word filter, sentence drops) |
 | `sentenceKeepThreshold`, `maxSentenceDropRatio`                    | 0.35, 0.7                            | Sentences below the threshold are dropped, at most this share of a message |
-| `mergeShortNarration`, `narrationMaxChars`                         | true, 400                            | Fold drop notes across short narration rows; size of a short row |
+| `mergeShortNarration`, `narrationMaxChars`                         | true, 400                            | Fold drop notes across short narration rows; size of a short row (at most 2000) |
 | `compressOnEntry`, `entryUser`, `entryAssistant`, `entryToolResults` | true, false, false, true           | Compress rows as they enter the transcript, and per kind    |
 | `entryTimeoutMs`, `entryResultMinChars`                            | 3000, 12000                          | Jev timeout on entry; tool output size from which it is trimmed |
 | `entryTrimCommands`                                                | build, test, install and log runners | Regular expression for Bash commands whose output may be trimmed |

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { abridgeText, applyDecisions, callKey, collectTexts, compact, hash, noteHead, prescore, resultKey, signalLines, textKey } from './compact'
+import { abridgeText, applyDecisions, callKey, collectTexts, compact, hash, noteHead, prescore, resolveOptions, resultKey, signalLines, textKey } from './compact'
 import { compressWords } from './squeeze'
 import { hasNote } from './state'
 import type { JevAsker, Message, Scores } from './types'
@@ -743,7 +743,7 @@ describe('merging notes across short narration rows', () => {
   for (const [name, text] of [
     ['(c) failure words', 'the build failed with an error'],
     ['(d) a pull request URL', 'opened https://github.com/o/r/pull/12 for review'],
-    ['(d) a question', 'Which file should I open next?'],
+    ['(d) a question', 'Which file next?'],
     ['(d) an instruction', 'We never push to main'],
     ['(d) an instruction with do not', 'do not touch the lock file'],
   ] as const)
@@ -770,6 +770,25 @@ describe('merging notes across short narration rows', () => {
     const asUser = run(sandwich(user('user words')), ['a', 'b'])
     expect(merged(asUser.out)).toEqual([])
     expect(asUser.out.map((m) => m.text)).toContain('user words')
+  })
+
+  test('(e) the newest 50 messages are the boundary: index len-51 folds, index len-50 stays', () => {
+    const tail = (n: number): Message[] => Array.from({ length: n }, (_, i) => user(`later ${i}`))
+    // The narration row sits at index 3, so the length decides how far it is from the end.
+    const old = run(sandwich(assistant('older row')), ['a', 'b'], { maxChars: 400 }, tail(48))
+    expect(old.messages.length - 3).toBe(51)
+    expect(merged(old.out).length).toBe(1)
+    const edge = run(sandwich(assistant('edge row')), ['a', 'b'], { maxChars: 400 }, tail(47))
+    expect(edge.messages.length - 3).toBe(50)
+    expect(merged(edge.out)).toEqual([])
+    expect(edge.out.map((m) => m.text)).toContain('edge row')
+  })
+
+  test('narrationMaxChars is limited to 2000', () => {
+    expect(resolveOptions({ narrationMaxChars: 1_000_000 }).narrationMaxChars).toBe(2000)
+    expect(resolveOptions({ narrationMaxChars: 2000 }).narrationMaxChars).toBe(2000)
+    expect(resolveOptions({ narrationMaxChars: 150 }).narrationMaxChars).toBe(150)
+    expect(resolveOptions({}).narrationMaxChars).toBe(400)
   })
 
   test('(f) a row already marked by a jev note stays', () => {

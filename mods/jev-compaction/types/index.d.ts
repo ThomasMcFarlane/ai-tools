@@ -12,6 +12,8 @@ export type JevCompactionStats = {
   // sentences dropped and characters saved by word compression during compactions
   sentencesDropped: number
   wordCharsSaved: number
+  // short narration rows folded into a drop note
+  narrationsMerged: number
   // characters saved by compressing rows as they entered the transcript
   entryCharsSaved: number
 }

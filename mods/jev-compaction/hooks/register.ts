@@ -892,7 +892,7 @@ async function onCommand($: EngineInterface, args: string) {
       .join(', ')
     const { value: scale = 1 } = await $.state.get(BUDGET)
     return {
-      text: `jev-compaction: ${s.applied} applied, ${s.deferred} deferred, ${s.fallbacks} built-in fallbacks; ~${s.freedTokens} tokens freed; ${s.requests} Jev requests; failed Jev requests: ${failures || 'none'}${scale < 1 ? ` (request budget at ${Math.round(scale * 100)}% after a size limit)` : ''}; ${s.sentencesDropped} sentences dropped, ${s.wordCharsSaved} chars saved by word compression, ${s.narrationsMerged ?? 0} short notes merged, ${s.entryCharsSaved} chars saved on entry`,
+      text: `jev-compaction: ${s.applied} applied, ${s.deferred} deferred, ${s.fallbacks} built-in fallbacks; ~${s.freedTokens} tokens freed; ${s.requests} Jev requests; failed Jev requests: ${failures || 'none'}${scale < 1 ? ` (request budget at ${Math.round(scale * 100)}% after a size limit)` : ''}; ${s.sentencesDropped} sentences dropped, ${s.wordCharsSaved} chars saved by word compression, ${s.narrationsMerged} short notes merged, ${s.entryCharsSaved} chars saved on entry`,
     }
   }
   if (word === 'now') {

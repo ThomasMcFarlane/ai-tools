@@ -49,6 +49,9 @@ export const USER_TEXT_MIN = USER_HEAD + USER_TAIL + ABRIDGE_SLACK
 const REQUEST_OVERHEAD_TOKENS = 20
 const MAX_PARALLEL_REQUESTS = 4
 
+/** Upper limit of `narrationMaxChars`: a longer row is never short narration. */
+export const NARRATION_MAX_CHARS_LIMIT = 2000
+
 export function resolveOptions(options: Partial<Options> = {}): Options {
   const out = { ...DEFAULT_OPTIONS }
   for (const key of Object.keys(DEFAULT_OPTIONS) as (keyof Options)[]) {
@@ -60,6 +63,7 @@ export function resolveOptions(options: Partial<Options> = {}): Options {
     } else if (typeof value === 'number' && Number.isFinite(value)) out[key as Exclude<keyof Options, 'goal' | 'textCompression' | 'mergeShortNarration'>] = Math.max(0, value)
   }
   out.maxSentenceDropRatio = Math.min(1, out.maxSentenceDropRatio)
+  out.narrationMaxChars = Math.min(NARRATION_MAX_CHARS_LIMIT, out.narrationMaxChars)
   out.preserveRecentMessages = Math.floor(out.preserveRecentMessages)
   out.truncateHeadChars = Math.floor(out.truncateHeadChars)
   return out
