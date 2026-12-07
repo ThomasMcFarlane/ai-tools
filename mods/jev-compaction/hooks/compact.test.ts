@@ -956,3 +956,25 @@ describe('folding rows that carry narration and a dropped call', () => {
     expect(out.filter((m) => m.text.includes('short note')).length).toBe(1)
   })
 })
+
+describe('a row marked in the same pass is never folded', () => {
+  const bashCall = (id: string): Message[] => [
+    assistant('', { toolUses: [{ tool_use_id: id, tool: 'Bash', input: { command: `cmd ${id}` }, text: 'r' }] }),
+    user('', { toolResults: [{ tool_use_id: id, text: 'r', isError: false }] }),
+  ]
+  const rest = (): Message[] => Array.from({ length: 30 }, (_, i) => [assistant(`plain ${i}`), user(`ask ${i}`)]).flat()
+  // An abridge only shortens text above 1100 characters, so that row is longer.
+  for (const [action, size] of [['stub', 660], ['abridge', 1300]] as const)
+    test(`a ${size}-character clean row set to ${action} stays out of the fold`, () => {
+      const row = 'a'.repeat(size)
+      const messages = [user('go'), ...bashCall('a'), assistant(row), ...bashCall('b'), ...rest()]
+      const counts: { truncated: number; dropped: number; abridged: number; stubbed: number; narrationsMerged?: number } = { truncated: 0, dropped: 0, abridged: 0, stubbed: 0 }
+      const tools = new Map([['a', 'drop_call' as const], ['b', 'drop_call' as const]])
+      const shrink = { words: false, skip: () => false, drops: new Map(), narration: { maxChars: 2000 } }
+      const out = applyDecisions(messages, tools, new Map([[3, action]]), 300, counts, shrink)
+      expect(out.some((m) => m.text.includes('short note'))).toBe(false)
+      expect(out.filter((m) => m.role === 'assistant').slice(0, 3).map((m) => m.text)).toEqual(['[jev dropped Bash: cmd a]', expect.not.stringContaining('[jev dropped'), '[jev dropped Bash: cmd b]'])
+      expect(counts.narrationsMerged ?? 0).toBe(0)
+      expect(counts.stubbed + counts.abridged).toBe(1)
+    })
+})

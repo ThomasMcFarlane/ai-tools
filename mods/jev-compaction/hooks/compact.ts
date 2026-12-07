@@ -392,6 +392,9 @@ export function applyDecisions(
       index < messages.length - NARRATION_RECENT &&
       !shrink.skip(index, 'assistant') &&
       !hasNote(message.text) &&
+      !rewritten.stubbed &&
+      !rewritten.abridged &&
+      rewritten.sentences === 0 &&
       isShortNarration(message.text, shrink.narration.maxChars, edited)
     if (unchanged) {
       out.push(message)
