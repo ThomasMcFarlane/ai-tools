@@ -1,6 +1,7 @@
 // The compaction event report. Every server detail (path, header, scheme, limits) is a constant in this file.
-// The engine needs a literal name in each `$.env.get` call, so the two variable names, AGENT_RESOURCE_URL (the base address)
-// and AGENT_RESOURCE_TOKEN (the bearer token), are spelled in `reportEvent` in register.ts and passed in here.
+// The engine needs a literal name in each `$.env.get` call, so the variable names are spelled in `reportEvent` in register.ts and passed in here:
+// AGENT_RESOURCE_URL (the base address), AGENT_RESOURCE_TOKEN_FILE (the path of the token file, which the kubelet rotates)
+// and AGENT_RESOURCE_TOKEN (the token itself, used when the file gives none).
 
 export const REPORT_PATH = '/compaction/event'
 export const REPORT_AUTH_HEADER = 'authorization'
@@ -61,6 +62,11 @@ export function eventBody(e: CompactionEvent): CompactionEvent {
     tokens_after: whole(e.tokens_after),
     duration_ms: whole(e.duration_ms),
   }
+}
+
+/** The bearer token: the trimmed file contents when there are any, else the trimmed variable. Empty counts as missing. */
+export function pickToken(fileText: string | undefined, envToken: string | undefined): string | undefined {
+  return (fileText ?? '').trim() || (envToken ?? '').trim() || undefined
 }
 
 export type ReportIo = {

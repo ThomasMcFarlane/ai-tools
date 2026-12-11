@@ -1749,6 +1749,50 @@ test('report: with the address but no token nothing is posted', async ($, on) =>
   expect(await reported(posts, 0)).toEqual([])
 })
 
+const TOKEN_FILE = '/var/run/secrets/agent-resource/token'
+const URL_ENV = { JEV_COMPACTION_API_KEY: KEY, AGENT_RESOURCE_URL: 'http://agent-resource.example.org:8080' }
+
+test('report: the token file wins over the token variable and is trimmed', async ($, on) => {
+  const { posts, logs, toasts } = await boot($, on, { p: 0, env: { ...URL_ENV, AGENT_RESOURCE_TOKEN_FILE: TOKEN_FILE, AGENT_RESOURCE_TOKEN: 'env-tok' }, files: { [TOKEN_FILE]: '  file-tok\n' } })
+  expect(isBuiltin(await compact($, 'plugin'))).toBe(false)
+  expect((await reported(posts))[0]!.headers['authorization']).toBe('Bearer file-tok')
+  expect([...logs, ...toasts].join('\n')).not.toMatch(/file-tok|env-tok/)
+})
+
+test('report: a missing token file falls back to the token variable', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, env: { ...URL_ENV, AGENT_RESOURCE_TOKEN_FILE: TOKEN_FILE, AGENT_RESOURCE_TOKEN: ' env-tok ' } })
+  await compact($, 'plugin')
+  expect((await reported(posts))[0]!.headers['authorization']).toBe('Bearer env-tok')
+})
+
+test('report: an empty token file falls back to the token variable', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, env: { ...URL_ENV, AGENT_RESOURCE_TOKEN_FILE: TOKEN_FILE, AGENT_RESOURCE_TOKEN: 'env-tok' }, files: { [TOKEN_FILE]: ' \n' } })
+  await compact($, 'plugin')
+  expect((await reported(posts))[0]!.headers['authorization']).toBe('Bearer env-tok')
+})
+
+test('report: the token file alone is enough', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, env: { ...URL_ENV, AGENT_RESOURCE_TOKEN_FILE: TOKEN_FILE }, files: { [TOKEN_FILE]: 'file-tok' } })
+  await compact($, 'plugin')
+  expect((await reported(posts))[0]!.headers['authorization']).toBe('Bearer file-tok')
+})
+
+test('report: with no usable token file and no token variable nothing is posted', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, env: { ...URL_ENV, AGENT_RESOURCE_TOKEN_FILE: TOKEN_FILE } })
+  expect(isBuiltin(await compact($, 'plugin'))).toBe(false)
+  expect(await reported(posts, 0)).toEqual([])
+})
+
+test('report: the token file is read again for each report', async ($, on) => {
+  const { posts, written } = await boot($, on, { p: 0, env: { ...URL_ENV, AGENT_RESOURCE_TOKEN_FILE: TOKEN_FILE } })
+  written[TOKEN_FILE] = 'tok-one'
+  await compact($, 'plugin')
+  expect((await reported(posts))[0]!.headers['authorization']).toBe('Bearer tok-one')
+  written[TOKEN_FILE] = 'tok-two'
+  await compact($, 'plugin')
+  expect((await reported(posts, 2))[1]!.headers['authorization']).toBe('Bearer tok-two')
+})
+
 test('report: the option reportEvents false posts nothing', { options: { reportEvents: false } }, async ($, on) => {
   const { posts } = await boot($, on, { p: 0, report: true })
   expect(isBuiltin(await compact($, 'plugin'))).toBe(false)

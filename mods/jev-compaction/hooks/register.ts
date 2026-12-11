@@ -14,7 +14,7 @@ import { describeOutput, findBoundary, sameList, withHandles } from './boundary'
 import type { Boundary } from './boundary'
 import { DEFAULT_METRICS_DIR, HEARTBEAT_SECONDS, PRUNE_EVERY_SECONDS, bumpCount, deferReason, emptyCounts, processId, pruneMetrics, writeMetrics } from './metrics'
 import type { MetricsIo, ProcessId } from './metrics'
-import { eventResult, eventTrigger, modelFamily, postEvent } from './report'
+import { eventResult, eventTrigger, modelFamily, pickToken, postEvent } from './report'
 import type { CompactionEvent, EventOutcome, EventProvider, EventRole, EventTrigger } from './report'
 import { head as cutHead } from './unicode'
 import type { CompactResult, JevAsker, Message, Protect } from './types'
@@ -477,8 +477,12 @@ function reportEvent($: EngineInterface, input: ReportInput): void {
   void (async () => {
     try {
       const base = await $.env.get('AGENT_RESOURCE_URL')
-      const token = await $.env.get('AGENT_RESOURCE_TOKEN')
-      if (!base || !token) return
+      if (!base) return
+      // The token file is read on every report: the kubelet rotates it. A missing or empty file falls back to the variable.
+      const tokenFile = await $.env.get('AGENT_RESOURCE_TOKEN_FILE')
+      const fileText = tokenFile ? await $.fs.read(tokenFile).catch(() => undefined) : undefined
+      const token = pickToken(fileText, await $.env.get('AGENT_RESOURCE_TOKEN'))
+      if (!token) return
       oneShot ??= (await $.state.get(ONE_SHOT)).value ?? false
       const role: EventRole = input.subagent ? 'subagent' : oneShot ? 'oneshot' : 'main'
       let model: unknown
