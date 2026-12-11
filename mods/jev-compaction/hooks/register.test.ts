@@ -56,6 +56,12 @@ type Setup = {
   beforeCommand?: (hostRows: Message[], listFrom: number) => void | Promise<void>
   // `$.session.usage()` fails while the host's `/compact` runs (inside the hook)
   failUsageInCommand?: boolean
+  // the event report: the endpoint variables are set, and the posts are kept in `posts`
+  report?: boolean
+  // the session model name
+  model?: string
+  // what the report endpoint does: answer, fail, or never answer
+  reportServer?: 'ok' | 'down' | 'hang'
 }
 
 const KEY = 'k-secret-123'
@@ -85,7 +91,9 @@ async function boot($: any, on: any, setup: Setup = {}) {
   const ran: { args: unknown; result: { messages?: Message[]; skip?: string } }[] = []
   const rows = mock.session(on)
   const stored = { get: () => rows.appended().map((r) => r.message as any) }
-  mock.env(on, setup.env ?? { JEV_COMPACTION_API_KEY: KEY, HOME: '/home/u' })
+  const posts: { url: string; headers: Record<string, string>; body: any }[] = []
+  mock.env(on, { ...(setup.env ?? { JEV_COMPACTION_API_KEY: KEY, HOME: '/home/u' }), ...(setup.report && { AGENT_RESOURCE_URL: 'http://agent-resource.example.org:8080/', AGENT_RESOURCE_TOKEN: 'report-token-xyz' }) })
+  on('session.model', () => ({ value: setup.model ?? 'claude-opus-5-5' }))
   const written: Record<string, string> = {}
   // The plugin's $.state, held here so a test reads and sets it.
   const state: Record<string, unknown> = {}
@@ -156,6 +164,12 @@ async function boot($: any, on: any, setup: Setup = {}) {
   }))
   on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
   on('http.fetch', (_$: any, e: any) => {
+    if (String(e.url).endsWith('/compaction/event')) {
+      posts.push({ url: e.url, headers: e.init.headers, body: JSON.parse(e.init.body) })
+      if (setup.reportServer === 'down') throw new Error('connection refused')
+      if (setup.reportServer === 'hang') return new Promise(() => undefined) as never
+      return { value: { status: 202, ok: true, headers: {}, text: '' } }
+    }
     if (setup.hang) return new Promise(() => undefined) as never
     const body = JSON.parse(e.init.body)
     requests.push({ url: e.url, headers: e.init.headers, body, inCommand })
@@ -208,7 +222,7 @@ async function boot($: any, on: any, setup: Setup = {}) {
   })
   on('session.start', () => ({ cwd: '/work' }))
   await $.session.start({ cwd: '/work', surface: setup.headless ? null : 'terminal', isInteractive: !setup.headless } as never)
-  return { requests, toasts, logs, compactCalls, usage, clock, stored, ran, written, commands, dirFiles, hostRows, state }
+  return { posts, requests, toasts, logs, compactCalls, usage, clock, stored, ran, written, commands, dirFiles, hostRows, state }
 }
 
 const compact = ($: any, trigger: string, extra: Record<string, unknown> = {}) =>
@@ -1585,4 +1599,179 @@ test('stream-json: a command that waits in the queue on the engine clock is stil
   expect(isBuiltin(ran[0]!.result)).toBe(false)
   expect(requests.some((r) => !r.inCommand)).toBe(true)
   expect(requests.filter((r) => r.inCommand)).toEqual([])
+})
+
+// --- Event report to the cluster endpoint (report.ts) ---
+
+const REPORT_URL = 'http://agent-resource.example.org:8080/compaction/event'
+const EVENT_KEYS = ['duration_ms', 'model_family', 'outcome', 'provider', 'role', 'tokens_after', 'tokens_before', 'trigger']
+
+// The report is sent after the result is decided and never awaited: let the pending work finish.
+const reported = async (posts: unknown[], count = 1) => {
+  for (let i = 0; i < 50 && posts.length < count; i++) await new Promise((resolve) => setTimeout(resolve, 5))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  return posts as { url: string; headers: Record<string, string>; body: Record<string, unknown> }[]
+}
+
+test('report: the body holds the contract fields only, goes to the endpoint with the bearer token, and carries no raw model name', async ($, on) => {
+  const { posts, logs, toasts } = await boot($, on, { p: 0, report: true, model: 'claude-opus-5-5' })
+  expect(isBuiltin(await compact($, 'plugin'))).toBe(false)
+  const [post, ...rest] = await reported(posts)
+  expect(rest).toEqual([])
+  expect(post!.url).toBe(REPORT_URL)
+  expect(post!.headers['authorization']).toBe('Bearer report-token-xyz')
+  expect(Object.keys(post!.body).sort()).toEqual(EVENT_KEYS)
+  expect(post!.body).toMatchObject({ trigger: 'periodic', provider: 'jev', outcome: 'applied', role: 'main', model_family: 'opus' })
+  for (const name of ['tokens_before', 'tokens_after', 'duration_ms'] as const) expect(Number.isInteger(post!.body[name])).toBe(true)
+  expect(post!.body['tokens_before']).toBe(450_000)
+  expect(post!.body['tokens_after']).toBeGreaterThan(0)
+  expect(post!.body['tokens_after']).toBeLessThan(450_000)
+  expect(JSON.stringify(post!.body)).not.toMatch(/claude|start|\/src|Read/)
+  expect([...logs, ...toasts].join('\n')).not.toContain('report-token-xyz')
+})
+
+test('report: the model family comes from the session model name (sonnet)', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, report: true, model: 'claude-sonnet-5-5' })
+  await compact($, 'plugin')
+  expect((await reported(posts))[0]!.body['model_family']).toBe('sonnet')
+})
+
+test('report: a model name that is none of the four families is other', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, report: true, model: 'gpt-6.2-sol' })
+  await compact($, 'plugin')
+  expect((await reported(posts))[0]!.body['model_family']).toBe('other')
+})
+
+test('report: trigger periodic, outcome applied (a stream-json turn end)', { options: OLD }, async ($, on) => {
+  const { posts, usage } = await bootHeadless($, on, { p: 0, report: true })
+  usage.tokens = 410_000
+  await $.turn.complete(reply())
+  const sent = await reported(posts)
+  expect(sent.length).toBe(1)
+  expect(sent[0]!.body).toMatchObject({ trigger: 'periodic', provider: 'jev', outcome: 'applied', role: 'main', tokens_before: 410_000 })
+})
+
+test('report: trigger auto, outcome applied', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, report: true })
+  await compact($, 'auto')
+  expect((await reported(posts))[0]!.body).toMatchObject({ trigger: 'auto', provider: 'jev', outcome: 'applied' })
+})
+
+test('report: trigger manual, outcome applied', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, report: true })
+  await compact($, 'manual')
+  expect((await reported(posts))[0]!.body).toMatchObject({ trigger: 'manual', provider: 'jev', outcome: 'applied' })
+})
+
+test('report: outcome deferred below the hard limit, with zero tokens after', { options: HARD }, async ($, on) => {
+  const { posts } = await boot($, on, { p: 1, tokens: 280_000, report: true })
+  expect((await compact($, 'plugin')).skip).toMatch(/deferred/)
+  expect((await reported(posts))[0]!.body).toMatchObject({ trigger: 'periodic', provider: 'jev', outcome: 'deferred', tokens_before: 280_000, tokens_after: 0 })
+})
+
+test('report: outcome fallback when the built-in summary runs instead', async ($, on) => {
+  const { posts } = await boot($, on, { p: 1, report: true })
+  expect(isBuiltin(await compact($, 'auto'))).toBe(true)
+  expect((await reported(posts))[0]!.body).toMatchObject({ trigger: 'auto', provider: 'builtin', outcome: 'fallback', tokens_after: 0 })
+})
+
+test('report: outcome error when Jev fails and the built-in summary runs', async ($, on) => {
+  const failing = await boot($, on, { status: 500, report: true })
+  expect(isBuiltin(await compact($, 'auto'))).toBe(true)
+  expect((await reported(failing.posts))[0]!.body).toMatchObject({ trigger: 'auto', provider: 'builtin', outcome: 'error' })
+})
+
+test('report: outcome error when Jev fails and the compaction is deferred', { options: HARD }, async ($, on) => {
+  const soft = await boot($, on, { status: 500, report: true, tokens: 280_000 })
+  expect((await compact($, 'plugin')).skip).toMatch(/500/)
+  expect((await reported(soft.posts))[0]!.body).toMatchObject({ trigger: 'periodic', provider: 'jev', outcome: 'error' })
+})
+
+test('report: no key is a deferral, not an error', { options: HARD }, async ($, on) => {
+  const { posts } = await boot($, on, { env: { HOME: '/home/u' }, report: true, tokens: 280_000 })
+  expect((await compact($, 'plugin')).skip).toMatch(/no Jev API key/)
+  expect((await reported(posts))[0]!.body).toMatchObject({ trigger: 'periodic', provider: 'jev', outcome: 'deferred' })
+})
+
+test('report: a transcript of 4096 messages is reported as deferred or as a fallback', { options: HARD }, async ($, on) => {
+  const many = Array.from({ length: 4096 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: 'x', toolUses: [] }))
+  const { posts, usage } = await boot($, on, { p: 0, tokens: 466_000, report: true })
+  await compact($, 'plugin', { messages: many })
+  usage.tokens = 280_000
+  await compact($, 'plugin', { messages: many })
+  const sent = await reported(posts, 2)
+  expect(sent.map((p) => [p.body['provider'], p.body['outcome']])).toEqual([['builtin', 'fallback'], ['jev', 'deferred']])
+})
+
+test('report: a subagent is left alone and reported as deferred with its role and no size', async ($, on) => {
+  const { posts, requests } = await boot($, on, { report: true, model: 'claude-opus-5-5' })
+  expect(isBuiltin(await compact($, 'auto', { agentId: 'sub-1' }))).toBe(true)
+  const sent = await reported(posts)
+  expect(sent.length).toBe(1)
+  expect(sent[0]!.body).toEqual({ trigger: 'auto', provider: 'builtin', outcome: 'deferred', role: 'subagent', model_family: 'other', tokens_before: 0, tokens_after: 0, duration_ms: 0 })
+  expect(requests).toEqual([])
+})
+
+test('report: precompute is no attempt and is not reported', async ($, on) => {
+  const { posts } = await boot($, on, { report: true })
+  await compact($, 'precompute')
+  expect(await reported(posts, 0)).toEqual([])
+})
+
+test('report: a one-shot -p run is reported once as deferred with the oneshot role', { options: OLD }, async ($, on) => {
+  const { posts, usage } = await bootHeadless($, on, { p: 0, report: true, files: { '/proc/self/cmdline': ONE_SHOT_ARGS } })
+  usage.tokens = 450_000
+  await $.turn.complete(reply())
+  await $.turn.complete(reply())
+  const sent = await reported(posts)
+  expect(sent.length).toBe(1)
+  expect(sent[0]!.body).toMatchObject({ trigger: 'periodic', provider: 'builtin', outcome: 'deferred', role: 'oneshot', model_family: 'opus', tokens_before: 450_000, tokens_after: 0 })
+})
+
+test('report: a periodic /compact that falls to the built-in summary in a stream-json session is reported once', { options: { ...OLD, hardTokens: 420_000 } }, async ($, on) => {
+  const { posts, usage } = await bootHeadless($, on, { p: 1, report: true })
+  usage.tokens = 450_000
+  await $.turn.complete(reply())
+  const sent = await reported(posts)
+  expect(sent.length).toBe(1)
+  expect(sent[0]!.body).toMatchObject({ trigger: 'periodic', provider: 'builtin', outcome: 'fallback' })
+})
+
+test('report: without the endpoint variables nothing is posted and the compaction applies', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0 })
+  expect(isBuiltin(await compact($, 'plugin'))).toBe(false)
+  expect(await reported(posts, 0)).toEqual([])
+})
+
+test('report: with the address but no token nothing is posted', async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, env: { JEV_COMPACTION_API_KEY: KEY, AGENT_RESOURCE_URL: 'http://agent-resource.example.org:8080' } })
+  expect(isBuiltin(await compact($, 'plugin'))).toBe(false)
+  expect(await reported(posts, 0)).toEqual([])
+})
+
+test('report: the option reportEvents false posts nothing', { options: { reportEvents: false } }, async ($, on) => {
+  const { posts } = await boot($, on, { p: 0, report: true })
+  expect(isBuiltin(await compact($, 'plugin'))).toBe(false)
+  expect(await reported(posts, 0)).toEqual([])
+})
+
+test('report: a dead server leaves the compaction result unchanged', async ($, on) => {
+  const down = await boot($, on, { p: 0, report: true, reportServer: 'down' })
+  const result = await compact($, 'plugin')
+  expect(isBuiltin(result)).toBe(false)
+  expect(result.messages!.length).toBe(8)
+  expect(await reported(down.posts)).toHaveLength(1)
+  expect(down.logs.join('\n')).not.toContain('report-token-xyz')
+  expect(down.logs.some((l) => /connection refused/.test(l))).toBe(false)
+})
+
+test('report: a server that never answers does not hold the compaction and is given up after 500 ms', async ($, on) => {
+  const { posts, clock, logs } = await boot($, on, { p: 0, report: true, reportServer: 'hang' })
+  const result = await compact($, 'plugin')
+  expect(isBuiltin(result)).toBe(false)
+  await reported(posts)
+  await clock.advance(600)
+  await reported(posts)
+  expect(posts).toHaveLength(1)
+  expect(logs.join('\n')).not.toContain('report-token-xyz')
 })
