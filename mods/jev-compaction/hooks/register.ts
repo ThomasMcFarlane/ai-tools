@@ -14,6 +14,8 @@ import { describeOutput, findBoundary, sameList, withHandles } from './boundary'
 import type { Boundary } from './boundary'
 import { DEFAULT_METRICS_DIR, HEARTBEAT_SECONDS, PRUNE_EVERY_SECONDS, bumpCount, deferReason, emptyCounts, processId, pruneMetrics, writeMetrics } from './metrics'
 import type { MetricsIo, ProcessId } from './metrics'
+import { eventResult, eventTrigger, modelFamily, postEvent } from './report'
+import type { CompactionEvent, EventOutcome, EventProvider, EventRole, EventTrigger } from './report'
 import { head as cutHead } from './unicode'
 import type { CompactResult, JevAsker, Message, Protect } from './types'
 
@@ -68,6 +70,7 @@ let commandAt = 0
 let ranCompact: SessionCompactResult | undefined
 let prescoreAt = 0
 let prescoring = false
+let oneShotReported = false
 // Set by `/jev-compact now`: $.session.compact() is refused inside a command, and from a timer the engine skips this
 // plugin's compaction hook (the built-in summary would run), so the next turn.complete does it.
 let nowPending = false
@@ -453,6 +456,57 @@ async function measured($: EngineInterface, tokens: number) {
   $.ui.log(`jev-compaction: measured ${tokens} tokens after the compaction (estimated ${m.after})`)
 }
 
+type ReportInput = {
+  trigger: EventTrigger
+  provider: EventProvider
+  outcome: EventOutcome
+  /** The size before; when not given, the session's own count is read. 0: not known. */
+  tokensBefore?: number
+  tokensAfter?: number
+  startedAt?: number
+  /** A subagent's own loop: its model and size are not the main session's. */
+  subagent?: boolean
+}
+
+/**
+ * Reports one compaction attempt to the cluster endpoint (see report.ts). Starts the work and answers at once: it is never
+ * awaited, so a slow or dead server cannot hold, delay or change a compaction. Never throws and never logs.
+ */
+function reportEvent($: EngineInterface, input: ReportInput): void {
+  if (!config.reportEvents) return
+  void (async () => {
+    try {
+      const base = await $.env.get('AGENT_RESOURCE_URL')
+      const token = await $.env.get('AGENT_RESOURCE_TOKEN')
+      if (!base || !token) return
+      oneShot ??= (await $.state.get(ONE_SHOT)).value ?? false
+      const role: EventRole = input.subagent ? 'subagent' : oneShot ? 'oneshot' : 'main'
+      let model: unknown
+      if (!input.subagent) model = await $.session.model().catch(() => undefined)
+      let before = input.tokensBefore
+      if (before === undefined) before = await $.session.usage().then((u) => u.context.tokens ?? 0, () => 0)
+      const event: CompactionEvent = {
+        trigger: input.trigger,
+        provider: input.provider,
+        outcome: input.outcome,
+        role,
+        model_family: modelFamily(model),
+        tokens_before: before,
+        tokens_after: input.outcome === 'applied' ? (input.tokensAfter ?? 0) : 0,
+        duration_ms: input.startedAt === undefined ? 0 : Date.now() - input.startedAt,
+      }
+      await postEvent(
+        { fetch: (url, init) => $.http.fetch(url, init), after: (ms, fn) => $.clock.after(ms, fn) },
+        base,
+        token,
+        event,
+      )
+    } catch {
+      // a report must never change what the compaction does
+    }
+  })()
+}
+
 function decisionPayload(verdict: Verdict, done: Awaited<ReturnType<typeof attempt>> | undefined, tokens: number | undefined, requests: number, trigger: T3Details['trigger']): T3Payload {
   if (verdict.act === 'apply' && done) {
     const s = done.result.stats
@@ -485,10 +539,15 @@ type Decision = {
   reported: T3Details['trigger']
   /** It was `/jev-compact now`. */
   now: boolean
+  /** The attempt failed (a Jev request, the transcript, the usage count); a missing key is not a failure. */
+  failed: boolean
+  startedAt: number
 }
 
 /** Asks Jev about the transcript and judges the result. Never throws: a failure is a verdict (see `failure`). */
 async function decide($: EngineInterface, messages: Message[], trigger: SessionCompactInput['trigger'], now: boolean, reuseOnly = false): Promise<Decision> {
+  const startedAt = Date.now()
+  let failed = false
   let key: string | undefined
   let verdict: Verdict
   let usage: Decision['usage']
@@ -503,11 +562,12 @@ async function decide($: EngineInterface, messages: Message[], trigger: SessionC
     verdict = judge({ trigger, isNow: now, ...done, minFreedTokens: config.minFreedTokens })
   } catch (err) {
     const text = redact(message(err), key)
+    failed = !/^no Jev API key/.test(text)
     if (/\((401|403)\b/.test(text)) cachedKey = undefined
     verdict = failure(now ? 'plugin' : trigger, text, usage?.tokens, usage && thresholdsFor(config, usage.window).hard)
   }
   const reported = now || trigger === 'plugin' ? PLUGIN_TRIGGER : trigger === 'auto' || trigger === 'manual' ? { kind: trigger } : undefined
-  return { verdict, done, usage, trigger, reported, now }
+  return { verdict, done, usage, trigger, reported, now, failed, startedAt }
 }
 
 /** Reports a decision and does its bookkeeping. The answer is the hook's: apply, skip, or the host's own summary (`next`). */
@@ -521,6 +581,7 @@ async function settle(
   const { verdict, done } = d
   const requests = asked ?? done?.result.stats.requests ?? 0
   await reportToT3($, decisionPayload(verdict, done, d.usage?.tokens, requests, d.reported))
+  reportEvent($, { ...eventResult(verdict.act, d.failed), trigger: eventTrigger(d.trigger, d.now), tokensBefore: done?.tokensBefore ?? d.usage?.tokens ?? 0, tokensAfter: done?.tokensAfter, startedAt: d.startedAt })
   try {
     if (verdict.act === 'apply' && done) {
       const freed = done.tokensBefore - done.tokensAfter
@@ -608,7 +669,11 @@ async function judgeCompact($: EngineInterface, e: SessionCompactInput, next: Ne
     await reportToT3($, { v: 1, details: { trigger: PLUGIN_TRIGGER, outcome: 'deferred', reason: 'rotation skipped, the compaction carried no transcript' } })
     return { skip: 'jev-compaction: rotation skipped, no transcript' }
   }
-  if (e.agentId !== undefined || e.trigger === 'precompute' || !Array.isArray(e.messages)) return next(e)
+  if (e.agentId !== undefined || e.trigger === 'precompute' || !Array.isArray(e.messages)) {
+    // The plugin leaves it to the host's summary: a subagent's own loop, or a compaction that carries no transcript.
+    if (e.trigger !== 'precompute') reportEvent($, { ...eventResult('next', false), outcome: 'deferred', trigger: eventTrigger(e.trigger), tokensBefore: e.agentId === undefined ? undefined : 0, subagent: e.agentId !== undefined })
+    return next(e)
+  }
   const now = isNow && Date.now() - nowAt < NOW_VALID_MS && (e.trigger === 'plugin' || e.trigger === 'manual')
   isNow = false
   // In a non-interactive session the mod's periodic compaction comes through `/compact`, so as `manual`.
@@ -622,7 +687,10 @@ async function judgeCompact($: EngineInterface, e: SessionCompactInput, next: Ne
   const decided = prepared
   prepared = undefined
   // The user asked for something specific: that is the built-in summary's job.
-  if (e.instructions) return next(e)
+  if (e.instructions) {
+    reportEvent($, { ...eventResult('next', false), outcome: 'deferred', trigger: eventTrigger(trigger) })
+    return next(e)
+  }
   // Judged before the command ran (see compactBetweenTurns), and the command ran because the answer was to apply. The hook judges the
   // host's own list again from the scores that check kept: no request, so no failure and no changed answer, and the kept messages
   // carry the engine's handles. It never returns a skip here: the host prints "Not compacted" for one, and in a T3 Code session that
@@ -634,28 +702,34 @@ async function judgeCompact($: EngineInterface, e: SessionCompactInput, next: Ne
         ? `jev-compaction: the checked list equals the host's (${e.messages.length} messages)`
         : `jev-compaction: the checked list differs from the host's (${decided.messages.length} and ${e.messages.length} messages), judging again from the kept scores`,
     )
-    const judged = await decide($, e.messages as Message[], trigger, decided.decision.now, true)
+    const judged = { ...(await decide($, e.messages as Message[], trigger, decided.decision.now, true)), startedAt: decided.decision.startedAt }
     // The requests were the check's: the totals count them with the compaction they paid for, also when this judgement throws.
     const asked = decided.decision.done?.result.stats.requests ?? 0
     if (judged.verdict.act === 'apply') return settle($, judged, () => next(e), asked)
     const why = judged.verdict.reason
     $.ui.log(`jev-compaction: the host's list could not be judged again (${why}); the host's own summary runs, no deferral`)
-    return settle($, { ...judged, verdict: { act: 'next', reason: why } }, () => next(e), asked)
+    return settle($, { ...judged, verdict: { act: 'next', reason: why }, failed: judged.failed || decided.decision.failed }, () => next(e), asked)
   }
   // The mod's own command with nothing prepared: the check found the list unknown or possibly cut at the hard limit, and left the command
   // to the host's summary. Jev is not asked here and the answer is never a skip, whatever the token count is now.
   if (ours) {
     $.ui.log('jev-compaction: no check was prepared for this /compact (the list was unknown or may be cut); the host\'s own summary runs, no Jev request')
     await bump($, { fallbacks: 1 }).catch(() => undefined)
+    reportEvent($, { ...eventResult('next', false), trigger: eventTrigger('plugin') })
     return next(e)
   }
   // The list may be cut. A soft compaction waits (the engine compacts at its own limit) unless the context is at or
   // above the hard limit; auto and manual, which must produce something, fall back.
   if (e.messages.length >= TRANSCRIPT_CAP) {
-    if (trigger !== 'plugin' && !now) return next(e)
+    const fallBack = (tokens?: number) => {
+      reportEvent($, { ...eventResult('next', false), trigger: eventTrigger(trigger, now), tokensBefore: tokens })
+      return next(e)
+    }
+    if (trigger !== 'plugin' && !now) return fallBack()
     const usage = await $.session.usage().then((u) => u.context, () => undefined)
-    if (usage?.tokens !== undefined && usage.tokens >= thresholdsFor(config, usage.window).hard) return next(e)
+    if (usage?.tokens !== undefined && usage.tokens >= thresholdsFor(config, usage.window).hard) return fallBack(usage.tokens)
     track($, (c) => bumpCount(c.deferred, 'transcript_cut'))
+    reportEvent($, { ...eventResult('skip', false), trigger: eventTrigger(trigger, now), tokensBefore: usage?.tokens ?? 0 })
     return { skip: 'jev-compaction: transcript over 4096 messages' }
   }
   const d = await decide($, e.messages as Message[], trigger, now)
@@ -709,6 +783,7 @@ async function preflight($: EngineInterface): Promise<{ result: SessionCompactRe
     if (await atHardLimit()) return undefined
     $.ui.log('jev-compaction: no compaction now, the list the host would give /compact is not known (the output of the last compaction is not in the rows)')
     track($, (c) => bumpCount(c.deferred, 'boundary_unknown'))
+    reportEvent($, { ...eventResult('skip', false), trigger: eventTrigger('plugin', now) })
     return { result: { skip: 'jev-compaction: the compaction list is not known' } }
   }
   // `$.session.messages()` is the newest 4096 only, so rows this long may be a cut of a longer list that the hook then refuses. A list found
@@ -718,6 +793,7 @@ async function preflight($: EngineInterface): Promise<{ result: SessionCompactRe
     if (await atHardLimit()) return undefined
     $.ui.log(`jev-compaction: no compaction now, the host list of ${list.messages.length} messages may be a cut of a longer one`)
     track($, (c) => bumpCount(c.deferred, 'transcript_cut'))
+    reportEvent($, { ...eventResult('skip', false), trigger: eventTrigger('plugin', now) })
     return { result: { skip: 'jev-compaction: transcript over 4096 messages' } }
   }
   $.ui.log(`jev-compaction: checking ${list.messages.length} messages (${list.kind === 'sliced' ? `from row ${list.from} of ${rows.length}` : `all ${rows.length} rows`})`)
@@ -731,7 +807,14 @@ async function preflight($: EngineInterface): Promise<{ result: SessionCompactRe
 async function onTurnComplete($: EngineInterface, e: TurnCompleteInput, next: Next<'turn.complete'>) {
   if ((e as { agentId?: string }).agentId !== undefined || e.reason !== 'answer') return next(e)
   oneShot ??= (await $.state.get(ONE_SHOT)).value ?? false
-  if (oneShot) return next(e)
+  if (oneShot) {
+    // A one-shot run is never compacted by the periodic trigger; one report per process shows that.
+    if (!oneShotReported) {
+      oneShotReported = true
+      reportEvent($, { ...eventResult('next', false), outcome: 'deferred', trigger: 'periodic' })
+    }
+    return next(e)
+  }
   if (compacting) return next(e)
   compacting = true
   try {
@@ -1219,6 +1302,7 @@ export const register: Register = (on, options) => {
   compacting = isNow = nowPending = false
   commandAt = 0
   interactive = oneShot = undefined
+  oneShotReported = false
   prescoreAt = 0
   prescoring = false
   measuring = undefined

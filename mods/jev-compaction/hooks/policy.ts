@@ -46,6 +46,7 @@ export type Config = {
   rotateHighTokens: number
   rotateKeepMessages: number
   rotateBudgetTokens: number
+  reportEvents: boolean
 }
 
 export const DEFAULTS: Config = {
@@ -93,6 +94,7 @@ export const DEFAULTS: Config = {
   rotateHighTokens: 250_000,
   rotateKeepMessages: 40,
   rotateBudgetTokens: 40_000,
+  reportEvents: true,
 }
 
 /** Windows above this use the absolute token thresholds, smaller ones percentages. */
