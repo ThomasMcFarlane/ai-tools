@@ -1,6 +1,6 @@
 {
   "name": "jev-compaction",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "author": {
     "name": "Thomas McFarlane"
   },
@@ -303,6 +303,13 @@
       "title": "Rotation: kept-message budget (tokens)",
       "description": "Estimated tokens the kept messages may use; above it fewer are kept, down to 10.",
       "default": 40000,
+      "required": false
+    },
+    "reportEvents": {
+      "type": "boolean",
+      "title": "Report compaction events",
+      "description": "Send one small report of each compaction attempt to the agent-resource endpoint (AGENT_RESOURCE_URL and AGENT_RESOURCE_TOKEN). It holds fixed fields only and never any text. Nothing is sent when the variables are missing.",
+      "default": true,
       "required": false
     }
   }

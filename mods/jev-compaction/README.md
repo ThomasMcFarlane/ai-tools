@@ -128,6 +128,17 @@ The `text` of the frame is the prefix `t3.compaction/v1 ` and one line of JSON:
 - All numbers are whole numbers of 0 or more. The line is under 4000 characters. `reason` is cut at 500 characters and the Jev key is never in it.
 - A failure to write the line never changes the compaction.
 
+## Event report (0.9.0)
+
+The mod can report each compaction attempt to the agent-resource endpoint of the cluster. The report shows which agents and which models compact by themselves and which compact only by hand. The option `reportEvents` (default true) switches it on or off.
+
+- **Where.** `POST $AGENT_RESOURCE_URL/compaction/event` with the header `Authorization: Bearer $AGENT_RESOURCE_TOKEN`. When one of the two variables is missing, nothing is sent. The path, header and limits are constants in `hooks/report.ts`.
+- **Body.** These fields only, with no free text: `trigger` (`periodic`, `auto`, `manual` or `unknown`), `provider` (`jev`, or `builtin` when the built-in summary runs instead), `outcome` (`applied`, `deferred`, `fallback` or `error`), `role` (`main`, `subagent` or `oneshot`), `model_family` (`opus`, `sonnet`, `haiku`, `fable` or `other`), and the whole numbers `tokens_before`, `tokens_after` (0 when nothing is applied) and `duration_ms`.
+- **Privacy.** The report never holds a transcript text, tool name, path or raw model name. The model family comes from the session model name. The token never goes to a log.
+- **Safe.** One try with a time limit of 500 ms and no retry. The report starts after the result is decided and nothing waits for it. A missing variable, a dead server or a slow server never changes a compaction.
+- **When.** One report for each attempt, at the point where the result is known: applied, deferred, fallback or error (a failed Jev request or attempt; a missing key is `deferred` or `fallback`). A compaction that the plugin leaves to the built-in summary (a subagent, a compaction with no transcript, a compaction with instructions) is reported as `deferred` with `provider` `builtin`. A one-shot `-p` run is reported once as `deferred` with role `oneshot` at its first turn end. `/jev-compact now` is reported as `manual`. A `precompute` and a rotation are not reported.
+- **Not known.** A subagent report has `model_family` `other` and `tokens_before` 0, because the host does not give the model or size of a subagent loop. `trigger` `unknown` is sent for a trigger that is none of the three.
+
 ## Options
 
 All options have defaults and are set in the plugin's config menu.
@@ -156,6 +167,7 @@ All options have defaults and are set in the plugin's config menu.
 | `rotate`                                                           | false                                | Rotate automatically when due                               |
 | `rotateAfterHours`, `rotateHighTurns`, `rotateHighTokens`          | 72, 100, 250000                      | When a rotation is due                                      |
 | `rotateKeepMessages`, `rotateBudgetTokens`                         | 40, 40000                            | Newest messages a rotation keeps, and their token budget    |
+| `reportEvents`                                                     | true                                 | Send a small report of each compaction attempt to agent-resource (see Event report) |
 
 ## Failed Jev requests
 
