@@ -1,6 +1,6 @@
 {
   "name": "jev-compaction",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "author": {
     "name": "Thomas McFarlane"
   },
@@ -308,7 +308,7 @@
     "reportEvents": {
       "type": "boolean",
       "title": "Report compaction events",
-      "description": "Send one small report of each compaction attempt to the agent-resource endpoint (AGENT_RESOURCE_URL and AGENT_RESOURCE_TOKEN). It holds fixed fields only and never any text. Nothing is sent when the variables are missing.",
+      "description": "Send one small report of each compaction attempt to the agent-resource endpoint (AGENT_RESOURCE_URL, with the token from the file AGENT_RESOURCE_TOKEN_FILE or else AGENT_RESOURCE_TOKEN). It holds fixed fields only and never any text. Nothing is sent when the variables are missing.",
       "default": true,
       "required": false
     }

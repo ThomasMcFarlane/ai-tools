@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { REPORT_PATH, REPORT_TIMEOUT_MS, endpoint, eventBody, eventResult, eventTrigger, modelFamily, postEvent } from './report'
+import { REPORT_PATH, REPORT_TIMEOUT_MS, endpoint, eventBody, eventResult, eventTrigger, modelFamily, pickToken, postEvent } from './report'
 import type { CompactionEvent, ReportIo } from './report'
 
 const EVENT: CompactionEvent = { trigger: 'periodic', provider: 'jev', outcome: 'applied', role: 'main', model_family: 'opus', tokens_before: 200_000, tokens_after: 120_000, duration_ms: 900 }
@@ -88,4 +88,14 @@ test('postEvent gives up after the timeout', async () => {
   expect(await result).toBe(false)
   expect(waited).toBe(REPORT_TIMEOUT_MS)
   expect(REPORT_TIMEOUT_MS).toBe(500)
+})
+
+test('pickToken: the file wins, then the variable, trimmed, empty counts as missing', () => {
+  expect(pickToken('file-token\n', 'env-token')).toBe('file-token')
+  expect(pickToken('  file-token \r\n', undefined)).toBe('file-token')
+  expect(pickToken(undefined, ' env-token ')).toBe('env-token')
+  expect(pickToken('', 'env-token')).toBe('env-token')
+  expect(pickToken(' \n', 'env-token')).toBe('env-token')
+  expect(pickToken(undefined, undefined)).toBeUndefined()
+  expect(pickToken('', '  ')).toBeUndefined()
 })

@@ -128,11 +128,11 @@ The `text` of the frame is the prefix `t3.compaction/v1 ` and one line of JSON:
 - All numbers are whole numbers of 0 or more. The line is under 4000 characters. `reason` is cut at 500 characters and the Jev key is never in it.
 - A failure to write the line never changes the compaction.
 
-## Event report (0.9.0)
+## Event report (0.9.1)
 
 The mod can report each compaction attempt to the agent-resource endpoint of the cluster. The report shows which agents and which models compact by themselves and which compact only by hand. The option `reportEvents` (default true) switches it on or off.
 
-- **Where.** `POST $AGENT_RESOURCE_URL/compaction/event` with the header `Authorization: Bearer $AGENT_RESOURCE_TOKEN`. When one of the two variables is missing, nothing is sent. The path, header and limits are constants in `hooks/report.ts`.
+- **Where.** `POST $AGENT_RESOURCE_URL/compaction/event` with the header `Authorization: Bearer <token>`. The token comes from the file at `$AGENT_RESOURCE_TOKEN_FILE`. The plugin reads this file again for each report, because the cluster rotates it. When the variable is unset or the file is missing, empty or unreadable, the plugin uses `$AGENT_RESOURCE_TOKEN` instead. Spaces and line ends around the token are removed. When `$AGENT_RESOURCE_URL` or the token is missing, nothing is sent. The path, header and limits are constants in `hooks/report.ts`.
 - **Body.** These fields only, with no free text: `trigger` (`periodic`, `auto`, `manual` or `unknown`), `provider` (`jev`, or `builtin` when the built-in summary runs instead), `outcome` (`applied`, `deferred`, `fallback` or `error`), `role` (`main`, `subagent` or `oneshot`), `model_family` (`opus`, `sonnet`, `haiku`, `fable` or `other`), and the whole numbers `tokens_before`, `tokens_after` (0 when nothing is applied) and `duration_ms`.
 - **Privacy.** The report never holds a transcript text, tool name, path or raw model name. The model family comes from the session model name. The token never goes to a log.
 - **Safe.** One try with a time limit of 500 ms and no retry. The report starts after the result is decided and nothing waits for it. A missing variable, a dead server or a slow server never changes a compaction.
