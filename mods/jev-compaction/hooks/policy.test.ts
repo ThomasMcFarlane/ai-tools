@@ -9,7 +9,7 @@ const WIDE = { ...DEFAULTS, triggerTokens: 400_000, targetTokens: 256_000, hardT
 
 describe('thresholds', () => {
   test('a 1M window uses the absolute token defaults', () => {
-    expect(thresholdsFor(DEFAULTS, 1_000_000)).toEqual({ trigger: 200_000, target: 120_000, hard: 250_000, softMinFreed: 30_000 })
+    expect(thresholdsFor(DEFAULTS, 1_000_000)).toEqual({ trigger: 200_000, target: 120_000, hard: 250_000, softMinFreed: 12_000 })
   })
   test('the defaults act before the engine: target below trigger below hard limit, all under its auto point (~366k on a 400k autoCompactWindow)', () => {
     const t = thresholdsFor(DEFAULTS, 1_000_000)
@@ -18,14 +18,14 @@ describe('thresholds', () => {
     expect(t.hard).toBeLessThan(366_000)
   })
   test('a small window uses percentages', () => {
-    expect(thresholdsFor(DEFAULTS, 200_000)).toEqual({ trigger: 120_000, target: 80_000, hard: 170_000, softMinFreed: 50_000 })
+    expect(thresholdsFor(DEFAULTS, 200_000)).toEqual({ trigger: 120_000, target: 80_000, hard: 170_000, softMinFreed: 20_000 })
     expect(thresholdsFor(DEFAULTS, 300_000).trigger).toBe(180_000)
     expect(thresholdsFor(DEFAULTS, 300_001).trigger).toBe(200_000)
   })
   test('userConfig numbers override the defaults, junk is ignored', () => {
     const config = resolveConfig({ triggerTokens: 350_000, minFreedTokens: 'x', model: 'jev-x', keyFile: '' })
     expect(config.triggerTokens).toBe(350_000)
-    expect(config.minFreedTokens).toBe(20_000)
+    expect(config.minFreedTokens).toBe(10_000)
     expect(config.model).toBe('jev-x')
     expect(config.keyFile).toBe('')
   })
@@ -94,8 +94,32 @@ describe('policy levels', () => {
     expect(judge({ ...base, trigger: 'auto', thresholds: small, tokensBefore: 167_000, tokensAfter: 167_000 }).act).toBe('next')
   })
   test('soft: freeing less than the soft minimum above the target is deferred, enough is applied', () => {
-    expect(judge({ ...base, tokensBefore: 420_000, tokensAfter: 390_001 }).act).toBe('skip')
-    expect(judge({ ...base, tokensBefore: 420_000, tokensAfter: 390_000 }).act).toBe('apply')
+    expect(judge({ ...base, tokensBefore: 420_000, tokensAfter: 408_001 }).act).toBe('skip')
+    expect(judge({ ...base, tokensBefore: 420_000, tokensAfter: 408_000 }).act).toBe('apply')
+  })
+  test('soft: default 1M thresholds apply moderate gains at 200k and defer tiny ones', () => {
+    const t = thresholdsFor(DEFAULTS, 1_000_000)
+    const soft = { trigger: 'plugin' as const, isNow: false, tokensBefore: 200_000, thresholds: t, minFreedTokens: DEFAULTS.minFreedTokens }
+    expect(judge({ ...soft, tokensAfter: 175_000 })).toEqual({ act: 'apply' })
+    expect(judge({ ...soft, tokensAfter: 188_000 })).toEqual({ act: 'apply' })
+    expect(judge({ ...soft, tokensAfter: 188_001 }).act).toBe('skip')
+    expect(judge({ ...soft, tokensAfter: 195_000 }).act).toBe('skip')
+  })
+  test('soft: default small-window 10% soft minimum applies at 20k freed on 200k and defers below', () => {
+    const t = thresholdsFor(DEFAULTS, 200_000)
+    const soft = { trigger: 'plugin' as const, isNow: false, tokensBefore: 140_000, thresholds: t, minFreedTokens: DEFAULTS.minFreedTokens }
+    expect(judge({ ...soft, tokensAfter: 120_000 })).toEqual({ act: 'apply' })
+    expect(judge({ ...soft, tokensAfter: 120_001 }).act).toBe('skip')
+  })
+  test('defaults: manual, auto and now honour the 10k minimum freed threshold', () => {
+    const t = thresholdsFor(DEFAULTS, 1_000_000)
+    const common = { isNow: false, tokensBefore: 200_000, thresholds: t, minFreedTokens: DEFAULTS.minFreedTokens }
+    expect(judge({ ...common, trigger: 'manual', tokensAfter: 190_000 })).toEqual({ act: 'apply' })
+    expect(judge({ ...common, trigger: 'manual', tokensAfter: 190_001 }).act).toBe('next')
+    expect(judge({ ...common, trigger: 'auto', tokensAfter: 190_000 })).toEqual({ act: 'apply' })
+    expect(judge({ ...common, trigger: 'auto', tokensAfter: 190_001 }).act).toBe('next')
+    expect(judge({ ...common, trigger: 'manual', isNow: true, tokensAfter: 190_000 })).toEqual({ act: 'apply' })
+    expect(judge({ ...common, trigger: 'manual', isNow: true, tokensAfter: 190_001 }).act).toBe('skip')
   })
   test('manual: applied when it frees the minimum, else built-in summary', () => {
     expect(judge({ ...base, trigger: 'manual', tokensAfter: 399_999 }).act).toBe('apply')
