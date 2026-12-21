@@ -11,6 +11,8 @@ T3 `watch_pull_request` and other harness notifications can supplement the comma
 
 In T3 Code, start the wait as a background shell command, call `t3_background_wait` with its shell ID, and **end the turn**. T3 shows **Waiting** and wakes the thread when the command exits. Outside T3, use the harness background command support and collect the result on exit.
 
+**Never stop, cancel, shorten or abandon an active watch because it is quiet, produces little or no output, or runs slowly.** Keep every active watch running until the watched PR or workflow reaches a terminal state (exit `0`, `1`, `2` unrecoverable, or `3`), or the user explicitly asks to stop. Never pass `--timeout`.
+
 Use gh-watcher 0.7.0 or later for relay-only waits, and 0.9.0 or later for immediate wake on PR merge or close during `wait` and `follow`. Configure the relay with `GH_WATCHER_EVENTS_URL` or `--events-url <url>`. All requests go through the relay with no GitHub polling from the client.
 
 ## Commands

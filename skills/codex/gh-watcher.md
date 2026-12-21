@@ -5,7 +5,9 @@ Start each wait as a background command with `--json`. Continue independent work
 
 T3 `watch_pull_request` and other harness notifications can supplement the command. Never use a notification in place of the wait or as the sole trigger to resume work. Do not use `gh run watch`, `gh pr checks --watch`, sleep loops, manual status polling or a direct GitHub polling fallback.
 
-In T3 Code, start the wait as a background command. If `t3_background_wait` is available and accepts the command session ID, call it and **end the turn** so T3 shows **Waiting** and wakes the thread when the command exits. If `t3_background_wait` is unavailable or returns unsupported, keep the turn open and read the command session handle until it completes.
+In T3 Code, start the wait as a background command. If `t3_background_wait` is available and accepts the command session ID, call it and **end the turn** so T3 shows **Waiting** and wakes the thread when the command exits. If `t3_background_wait` is unavailable or returns unsupported, keep the turn open and keep reading the command session handle until `gh-watcher` exits. Ending the turn without `t3_background_wait` kills the active command session and stops the watcher.
+
+**Never stop, cancel, shorten or abandon an active watch because it is quiet, produces little or no output, or runs slowly.** Long-running CI jobs and release matrices stay quiet for tens of minutes. Keep every active watch running until the watched PR or workflow reaches a terminal state (exit `0`, `1`, `2` unrecoverable, or `3`), or the user explicitly asks to stop. Never pass `--timeout`.
 
 Use gh-watcher 0.7.0 or later for relay-only waits, and 0.9.0 or later for immediate wake on PR merge or close during `wait` and `follow`. Configure the relay with `GH_WATCHER_EVENTS_URL` or `--events-url <url>`. All requests go through the relay with no GitHub polling from the client.
 

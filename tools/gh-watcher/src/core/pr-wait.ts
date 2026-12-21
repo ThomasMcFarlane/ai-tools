@@ -1,7 +1,14 @@
 import { MAX_EVENT_WAIT_SECONDS } from './events.js';
 import { diffPr, sinceEvents, stateEvents, summarisePr } from './pr.js';
 import { prStatusToSnapshot, RelaySession } from './relay.js';
-import type { PrEvent, PrEventKind, PrSnapshot, PrSummary } from './types.js';
+import {
+  targetKey,
+  type PrEvent,
+  type PrEventKind,
+  type PrSnapshot,
+  type PrSummary,
+} from './types.js';
+import { formatElapsed, HEARTBEAT_INTERVAL_MS } from './wait.js';
 
 export type PrTarget = { kind: 'pr'; number: number } | { kind: 'branch'; branch: string };
 
@@ -65,7 +72,10 @@ async function watchPr(
   follow: boolean,
 ): Promise<PrWaitResult> {
   const clock = deps.now ?? Date.now;
-  const deadline = clock() + options.timeoutMs;
+  const startedAt = clock();
+  let lastHeartbeatAt = startedAt;
+  const log = deps.log ?? ((line: string) => process.stderr.write(`${line}\n`));
+  const deadline = startedAt + options.timeoutMs;
   const session = new RelaySession({
     baseUrl: options.eventsUrl,
     fetchFn: deps.fetchFn,
@@ -166,6 +176,13 @@ async function watchPr(
     }
     if (snapshot === undefined) {
       sawNone = true;
+    }
+    if (clock() - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+      lastHeartbeatAt = clock();
+      const stateLabel = snapshot === undefined ? 'none' : snapshot.state.toLowerCase();
+      log(
+        `gh-watcher: still waiting on ${options.repo} ${targetKey(options.target)} (pr=${stateLabel}, elapsed=${formatElapsed(clock() - startedAt)})`,
+      );
     }
     if (deadline - clock() <= 0) {
       return { kind: 'timeout', events: seen, pr: summary, source: 'relay', ...extra() };
