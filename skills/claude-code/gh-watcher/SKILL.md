@@ -17,8 +17,16 @@ To show **Waiting** in T3 Code, mark the background command with `t3_background_
 - **Claude Code.** Start Bash with `run_in_background: true`. Call `t3_background_wait` with the task ID (load it with `ToolSearch` if deferred), then end the turn. T3 shows **Waiting** and wakes the thread when the command exits.
 - **Gemini / Antigravity.** Start `run_command` with a short `WaitMsBeforeAsync` (such as `500`) so it runs in the background. If `t3_background_wait` is present, call it with the task ID. End the turn without polling so the harness wakes the thread on exit.
 - **OpenCode, Cursor and ACP agents (Kimi, Z.AI, OpenCode Go).** Start the wait as a background shell command. Call `t3_background_wait` with the shell ID (or PID where supported), then end the turn. T3 shows **Waiting** and wakes the thread on exit.
-- **Codex.** Start the wait as a background command. If `t3_background_wait` is available and accepts the command session ID, end the turn so T3 shows **Waiting** and wakes on exit. If `t3_background_wait` is unavailable or returns unsupported, keep the turn open and read the command session handle until it completes.
+- **Codex.** Start the wait as a background command. If `t3_background_wait` is available and accepts the command session ID, end the turn so T3 shows **Waiting** and wakes on exit. If `t3_background_wait` is unavailable or returns unsupported, keep the turn open and keep reading the command session handle until `gh-watcher` exits. Ending the turn without `t3_background_wait` kills the active command session and stops the watcher.
 - **Grok and other harnesses.** Start the wait in the background. If `t3_background_wait` is available, call it with the task or shell ID and end the turn. Otherwise, end the turn if the harness wakes automatically on exit, or hold the turn open until the command finishes.
+
+### Never stop a quiet or slow watch
+
+Keep every active `gh-watcher` wait running until the watched PR or workflow reaches a terminal state (exit `0`, `1`, `2` for an unrecoverable error, or `3`), or the user explicitly asks to stop.
+
+- Never stop, cancel, shorten or abandon an active watch because it is quiet, produces little or no output, or runs longer than expected.
+- Long-running CI jobs and release matrices stay quiet for tens of minutes. Quiet waiting is normal and does not mean the watcher is stuck.
+- Never pass `--timeout` to shorten a wait, and never end a turn early on a harness without `t3_background_wait`.
 
 ## Relay configuration
 

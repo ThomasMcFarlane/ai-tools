@@ -44,6 +44,23 @@ export type WaitResult =
 /** After this long with no run, check or status at all, tell the user that no checks exist yet. */
 export const NO_CHECKS_NOTICE_MS = 30_000;
 
+/** Emit a stderr liveness line at least this often during quiet waits so harnesses know the watcher is alive. */
+export const HEARTBEAT_INTERVAL_MS = 60_000;
+
+export function formatElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`;
+  }
+  return seconds > 0 ? `${minutes}m${seconds}s` : `${minutes}m`;
+}
+
 /** Terminal only for a finished, non-empty set: `none` and `pending` never end a wait. */
 export function isTerminal(report: CheckReport): boolean {
   return (
@@ -95,6 +112,7 @@ export async function waitForTerminal(
       deadline,
     });
     const startedAt = clock();
+    let lastHeartbeatAt = startedAt;
     let noticed = false;
     let after = 0;
     let last: CheckReport | undefined;
@@ -123,6 +141,12 @@ export async function waitForTerminal(
       if (report.state === 'none' && !noticed && clock() - startedAt >= NO_CHECKS_NOTICE_MS) {
         noticed = true;
         log('gh-watcher: no checks exist yet for this target; still waiting');
+      }
+      if (clock() - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+        lastHeartbeatAt = clock();
+        log(
+          `gh-watcher: still waiting on ${options.repo} ${report.targetKey} (state=${report.state}, elapsed=${formatElapsed(clock() - startedAt)})`,
+        );
       }
       if (snapshot.rev < after || snapshot.changed || snapshot.bootChanged === true || first) {
         await deps.onPending?.(report, snapshot);
@@ -171,6 +195,7 @@ export async function waitForTerminal(
   });
 
   const startedAt = clock();
+  let lastHeartbeatAt = startedAt;
   let noticed = false;
 
   // Step 1: Probe /api/pr-status first so an already merged or closed PR ends immediately.
@@ -240,6 +265,12 @@ export async function waitForTerminal(
       if (report.state === 'none' && !noticed && clock() - startedAt >= NO_CHECKS_NOTICE_MS) {
         noticed = true;
         log('gh-watcher: no checks exist yet for this target; still waiting');
+      }
+      if (clock() - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+        lastHeartbeatAt = clock();
+        sharedLog(
+          `gh-watcher: still waiting on ${options.repo} ${report.targetKey} (state=${report.state}, elapsed=${formatElapsed(clock() - startedAt)})`,
+        );
       }
       if (snapshot.rev < statusAfter || snapshot.changed || snapshot.bootChanged === true) {
         await deps.onPending?.(report, snapshot);
