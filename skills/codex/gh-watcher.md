@@ -1,9 +1,9 @@
 # gh-watcher
 
-**Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait.**
+**Use `gh-watcher` as the sole tool for pull request processing and monitoring, including checks, reviews, merges, closures and post-merge GitHub Actions runs.**
 Start each wait as a background command with `--json`. Continue independent work during the wait, then receive the command's JSON and exit code before you act on the result.
 
-T3 `watch_pull_request` and other harness notifications can supplement the command. Never use a notification in place of the wait or as the sole trigger to resume work. Do not use `gh run watch`, `gh pr checks --watch`, sleep loops, manual status polling or a direct GitHub polling fallback.
+Do not use T3 `watch_pull_request`, T3 PR monitors, supplemental watches, other PR monitoring tools, `gh run watch`, `gh pr checks --watch`, sleep loops, manual status polling or any polling fallback. Never use a harness notification or another watcher alongside or in place of `gh-watcher`.
 
 In T3 Code, start the wait as a background command. If `t3_background_wait` is available and accepts the command session ID, call it and **end the turn** so T3 shows **Waiting** and wakes the thread when the command exits. If `t3_background_wait` is unavailable or returns unsupported, keep the turn open and keep reading the command session handle until `gh-watcher` exits. Ending the turn without `t3_background_wait` kills the active command session and stops the watcher.
 

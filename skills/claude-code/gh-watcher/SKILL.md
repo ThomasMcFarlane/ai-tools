@@ -1,14 +1,14 @@
 ---
 name: gh-watcher
-description: Use gh-watcher for every GitHub Actions and pull request lifecycle wait. Wait for checks before merging, follow exact workflow runs through publication and deployment, and wait for reviews, merges and other pull request events.
+description: Use gh-watcher as the sole tool for pull request processing and monitoring, including checks, reviews, merges, closures and post-merge GitHub Actions runs.
 ---
 
 # gh-watcher
 
-**Use `gh-watcher` for every GitHub Actions and pull request lifecycle wait.**
+**Use `gh-watcher` as the sole tool for pull request processing and monitoring, including checks, reviews, merges, closures and post-merge GitHub Actions runs.**
 Start each wait as a background command with `--json`. Continue independent work during the wait, then hand the wait to the harness so T3 shows **Waiting** instead of **Working**. Receive the command's JSON and exit code on wake, then act on the result.
 
-T3 `watch_pull_request` and other harness notifications can supplement the command. Never use a notification in place of the wait or as the sole trigger to resume work. Do not use `gh run watch`, `gh pr checks --watch`, sleep loops, manual status polling or a direct GitHub polling fallback.
+Do not use T3 `watch_pull_request`, T3 PR monitors, supplemental watches, other PR monitoring tools, `gh run watch`, `gh pr checks --watch`, sleep loops, manual status polling or any polling fallback. Never use a harness notification or another watcher alongside or in place of `gh-watcher`.
 
 ### Waiting in T3 Code (all providers)
 
