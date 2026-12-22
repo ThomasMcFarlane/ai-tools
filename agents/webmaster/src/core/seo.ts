@@ -1,7 +1,8 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import type { EvidenceCheck, EvidenceFinding } from '@ai-tools/agent-kit';
 import {
   defaultHttpFetcher,
+  isPrivateOrLoopbackHost,
   normalizeUrl,
   type AuditSectionResult,
   type HttpFetcher,
@@ -59,6 +60,7 @@ export interface SeoAuditOptions {
   fetcher?: HttpFetcher;
   readFile?: (path: string) => string;
   isLocalFile?: boolean;
+  allowPrivateTargets?: boolean;
 }
 
 export interface SeoAuditResult extends AuditSectionResult {
@@ -70,17 +72,91 @@ export interface SeoAuditResult extends AuditSectionResult {
 }
 
 function stripComments(html: string): string {
-  return html.replace(/<!--[\s\S]*?-->/g, '');
+  const parts: string[] = [];
+  let pos = 0;
+  while (pos < html.length) {
+    const start = html.indexOf('<!--', pos);
+    if (start === -1) {
+      parts.push(html.slice(pos));
+      break;
+    }
+    parts.push(html.slice(pos, start));
+    const end = html.indexOf('-->', start + 4);
+    if (end === -1) {
+      parts.push(html.slice(start));
+      break;
+    }
+    pos = end + 3;
+  }
+  return parts.join('');
+}
+
+interface ExtractedElement {
+  openTag: string;
+  innerHtml: string;
+}
+
+function isTagNameBoundary(ch: string | undefined): boolean {
+  return ch === undefined || ch === '>' || ch === '/' || /\s/.test(ch);
+}
+
+function extractElements(source: string, tagName: string): ExtractedElement[] {
+  const results: ExtractedElement[] = [];
+  const lower = source.toLowerCase();
+  const openPrefix = `<${tagName.toLowerCase()}`;
+  const closePrefix = `</${tagName.toLowerCase()}`;
+  let pos = 0;
+
+  while (pos < source.length) {
+    const start = lower.indexOf(openPrefix, pos);
+    if (start === -1) break;
+
+    if (!isTagNameBoundary(lower[start + openPrefix.length])) {
+      pos = start + openPrefix.length;
+      continue;
+    }
+
+    const openEnd = source.indexOf('>', start + openPrefix.length);
+    if (openEnd === -1) break;
+
+    let closeSearch = openEnd + 1;
+    let closeStart = -1;
+    let closeEnd = -1;
+    while (closeSearch < lower.length) {
+      const idx = lower.indexOf(closePrefix, closeSearch);
+      if (idx === -1) break;
+      let after = idx + closePrefix.length;
+      while (after < lower.length && /\s/.test(lower[after] ?? '')) {
+        after += 1;
+      }
+      if (lower[after] === '>') {
+        closeStart = idx;
+        closeEnd = after;
+        break;
+      }
+      closeSearch = idx + closePrefix.length;
+    }
+
+    if (closeStart === -1) break;
+
+    results.push({
+      openTag: source.slice(start, openEnd + 1),
+      innerHtml: source.slice(openEnd + 1, closeStart),
+    });
+    pos = closeEnd + 1;
+  }
+
+  return results;
 }
 
 function decodeBasicEntities(text: string): string {
   return text
-    .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
-    .replace(/&apos;/gi, "'");
+    .replace(/&apos;/gi, "'")
+    .replace(/&amp;/gi, '&');
 }
 
 function parseAttributes(tagOpen: string): Record<string, string> {
@@ -113,12 +189,13 @@ export function parseHtmlSeo(rawHtml: string): HtmlSeoReport {
   const htmlAttrs = htmlTagMatch !== null ? parseAttributes(htmlTagMatch[0]) : {};
   const lang = htmlAttrs.lang !== undefined && htmlAttrs.lang !== '' ? htmlAttrs.lang : null;
 
-  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
-  const titleText = titleMatch !== null ? stripInnerTags(titleMatch[1] ?? '') : '';
+  const titleElements = extractElements(html, 'title');
+  const titleText =
+    titleElements.length > 0 ? stripInnerTags(titleElements[0]?.innerHtml ?? '') : '';
   const title = titleText !== '' ? titleText : null;
 
   let description: string | null = null;
-  let robots: string | null = null;
+  const robotsValues: string[] = [];
   const openGraph: HtmlSeoReport['openGraph'] = {
     title: null,
     description: null,
@@ -142,8 +219,8 @@ export function parseHtmlSeo(rawHtml: string): HtmlSeoReport {
 
     if (name === 'description' && description === null && content !== '') {
       description = content;
-    } else if (name === 'robots' && robots === null && content !== '') {
-      robots = content;
+    } else if (name === 'robots' && content !== '') {
+      robotsValues.push(content);
     }
 
     const ogKey = property ?? name;
@@ -171,21 +248,19 @@ export function parseHtmlSeo(rawHtml: string): HtmlSeoReport {
     }
   }
 
+  const robots = robotsValues.length > 0 ? robotsValues.join(', ') : null;
+
   const h1Texts: string[] = [];
-  const h1Regex = /<h1\b[^>]*>([\s\S]*?)<\/h1>/gi;
-  let h1Match: RegExpExecArray | null;
-  while ((h1Match = h1Regex.exec(html)) !== null) {
-    h1Texts.push(stripInnerTags(h1Match[1] ?? ''));
+  for (const el of extractElements(html, 'h1')) {
+    h1Texts.push(stripInnerTags(el.innerHtml));
   }
 
   const jsonLd: JsonLdBlock[] = [];
-  const scriptRegex = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
-  let scriptMatch: RegExpExecArray | null;
-  while ((scriptMatch = scriptRegex.exec(html)) !== null) {
-    const attrs = parseAttributes(`<script ${scriptMatch[1] ?? ''}>`);
+  for (const el of extractElements(html, 'script')) {
+    const attrs = parseAttributes(el.openTag);
     const type = attrs.type?.toLowerCase().split(';')[0]?.trim();
     if (type !== 'application/ld+json') continue;
-    const raw = (scriptMatch[2] ?? '').trim();
+    const raw = el.innerHtml.trim();
     try {
       JSON.parse(raw);
       jsonLd.push({ raw, valid: true });
@@ -225,9 +300,42 @@ export function parseHtmlSeo(rawHtml: string): HtmlSeoReport {
 function robotsRuleMatches(rule: string, targetPath: string): boolean {
   if (rule === '') return false;
   if (rule === '/') return true;
-  const escaped = rule.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  const anchored = rule.endsWith('$') ? `^${escaped.slice(0, -2)}$` : `^${escaped}`;
-  return new RegExp(anchored).test(targetPath);
+
+  const endAnchored = rule.endsWith('$');
+  const pattern = endAnchored ? rule.slice(0, -1) : rule;
+  if (pattern === '') {
+    return endAnchored ? targetPath === '' : true;
+  }
+
+  const parts = pattern.split('*');
+  if (parts.length === 1) {
+    return endAnchored ? targetPath === pattern : targetPath.startsWith(pattern);
+  }
+
+  const first = parts[0] ?? '';
+  if (!targetPath.startsWith(first)) return false;
+
+  let pos = first.length;
+  let endLimit = targetPath.length;
+  let middleEnd = parts.length;
+
+  if (endAnchored) {
+    const last = parts[parts.length - 1] ?? '';
+    if (!targetPath.endsWith(last)) return false;
+    endLimit = targetPath.length - last.length;
+    if (endLimit < pos) return false;
+    middleEnd = parts.length - 1;
+  }
+
+  for (let i = 1; i < middleEnd; i += 1) {
+    const chunk = parts[i] ?? '';
+    if (chunk === '') continue;
+    const idx = targetPath.indexOf(chunk, pos);
+    if (idx === -1 || idx + chunk.length > endLimit) return false;
+    pos = idx + chunk.length;
+  }
+
+  return true;
 }
 
 export function parseRobotsTxt(text: string, targetPath = '/'): RobotsReport {
@@ -240,11 +348,7 @@ export function parseRobotsTxt(text: string, targetPath = '/'): RobotsReport {
 
   for (const rawLine of text.split(/\r?\n/)) {
     const withoutComment = rawLine.replace(/#.*$/, '').trim();
-    if (withoutComment === '') {
-      inWildcardGroup = false;
-      seenDirectiveInGroup = false;
-      continue;
-    }
+    if (withoutComment === '') continue;
     const colonIndex = withoutComment.indexOf(':');
     if (colonIndex === -1) continue;
     const directive = withoutComment.slice(0, colonIndex).trim().toLowerCase();
@@ -339,10 +443,8 @@ export function parseSitemapXml(xml: string): SitemapReport {
   }
 
   const urls: string[] = [];
-  const locRegex = /<loc\b[^>]*>([\s\S]*?)<\/loc>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = locRegex.exec(trimmed)) !== null) {
-    const loc = decodeBasicEntities((match[1] ?? '').trim());
+  for (const el of extractElements(trimmed, 'loc')) {
+    const loc = decodeBasicEntities(el.innerHtml.trim());
     if (loc !== '') urls.push(loc);
   }
 
@@ -656,9 +758,13 @@ function buildHtmlChecks(
 
 function isUrlTarget(target: string, isLocalFile?: boolean): boolean {
   if (isLocalFile === true) return false;
+  if (isLocalFile === false) return true;
   if (/^https?:\/\//i.test(target.trim())) return true;
-  if (existsSync(target)) return false;
-  return true;
+  try {
+    return !statSync(target).isFile();
+  } catch {
+    return true;
+  }
 }
 
 export async function auditSeo(
@@ -700,9 +806,14 @@ export async function auditSeo(
   const checks: EvidenceCheck[] = [];
   const findings: EvidenceFinding[] = [];
 
+  const fetchOpts = {
+    redirect: 'follow' as const,
+    ...(opts.allowPrivateTargets ? { allowPrivateTargets: true } : {}),
+  };
+
   let pageHtml = '';
   try {
-    const pageRes = await fetcher(parsed.toString(), { redirect: 'follow' });
+    const pageRes = await fetcher(parsed.toString(), fetchOpts);
     if (pageRes.status >= 400) {
       checks.push({
         id: 'seo.fetch',
@@ -751,24 +862,25 @@ export async function auditSeo(
   findings.push(...htmlOutcome.findings);
 
   const robotsUrl = `${parsed.origin}/robots.txt`;
+  const targetPath = `${parsed.pathname || '/'}${parsed.search}`;
   let robots: RobotsReport | undefined;
   try {
-    const robotsRes = await fetcher(robotsUrl, { redirect: 'follow' });
+    const robotsRes = await fetcher(robotsUrl, fetchOpts);
     if (robotsRes.status === 200) {
-      robots = parseRobotsTxt(robotsRes.body, parsed.pathname || '/');
+      robots = parseRobotsTxt(robotsRes.body, targetPath);
       if (robots.disallowed) {
         checks.push({
           id: 'seo.robots-txt',
           name: 'robots.txt crawlability',
           status: 'fail',
-          details: `Path ${parsed.pathname || '/'} is disallowed by rule '${robots.matchedRule}'`,
+          details: `Path ${targetPath} is disallowed by rule '${robots.matchedRule}'`,
         });
         findings.push({
           id: 'seo-robots-disallowed',
           ruleId: 'seo.robots-disallowed',
           severity: 'high',
           title: 'Target path disallowed by robots.txt',
-          message: `${robotsUrl} disallows '${parsed.pathname || '/'}' via '${robots.matchedRule}'.`,
+          message: `${robotsUrl} disallows '${targetPath}' via '${robots.matchedRule}'.`,
           location: { url: robotsUrl },
           remediation: 'Update robots.txt if search crawlers should index this path.',
         });
@@ -810,61 +922,87 @@ export async function auditSeo(
     });
   }
 
-  const sitemapUrl = robots?.sitemaps[0] ?? `${parsed.origin}/sitemap.xml`;
-  let sitemap: SitemapReport | undefined;
-  try {
-    const sitemapRes = await fetcher(sitemapUrl, { redirect: 'follow' });
-    if (sitemapRes.status === 200) {
-      sitemap = parseSitemapXml(sitemapRes.body);
-      if (sitemap.valid) {
-        checks.push({
-          id: 'seo.sitemap-xml',
-          name: 'sitemap.xml validation',
-          status: 'pass',
-          details: `Valid ${sitemap.kind} with ${sitemap.urlCount} entry(ies)`,
-        });
+  const rawSitemapUrl = robots?.sitemaps[0];
+  let sitemapUrl = `${parsed.origin}/sitemap.xml`;
+  let invalidSitemapError: string | undefined;
+  if (rawSitemapUrl !== undefined) {
+    try {
+      const parsedSitemap = new URL(rawSitemapUrl);
+      if (parsedSitemap.protocol !== 'http:' && parsedSitemap.protocol !== 'https:') {
+        invalidSitemapError = `unsupported sitemap URL scheme '${parsedSitemap.protocol}'`;
+      } else if (!opts.allowPrivateTargets && isPrivateOrLoopbackHost(parsedSitemap.hostname)) {
+        invalidSitemapError = `blocked sitemap URL targeting private or loopback host '${parsedSitemap.hostname}'`;
       } else {
-        checks.push({
-          id: 'seo.sitemap-xml',
-          name: 'sitemap.xml validation',
-          status: 'fail',
-          details: sitemap.error ?? 'Invalid sitemap XML',
-        });
-        findings.push({
-          id: 'seo-sitemap-invalid',
-          ruleId: 'seo.sitemap-invalid',
-          severity: 'high',
-          title: 'Invalid sitemap.xml',
-          message: `${sitemapUrl} is not a valid sitemap: ${sitemap.error ?? 'parse failed'}.`,
-          location: { url: sitemapUrl },
-          remediation: 'Serve a valid XML <urlset> or <sitemapindex> with at least one <loc>.',
-        });
+        sitemapUrl = parsedSitemap.toString();
       }
-    } else {
-      checks.push({
-        id: 'seo.sitemap-xml',
-        name: 'sitemap.xml validation',
-        status: 'warn',
-        details: `Sitemap ${sitemapUrl} returned HTTP ${sitemapRes.status}`,
-      });
-      findings.push({
-        id: 'seo-sitemap-missing',
-        ruleId: 'seo.sitemap-missing',
-        severity: 'low',
-        title: 'Sitemap unavailable',
-        message: `${sitemapUrl} returned HTTP ${sitemapRes.status}.`,
-        location: { url: sitemapUrl },
-        remediation: 'Publish an XML sitemap at /sitemap.xml and declare it in robots.txt.',
-      });
+    } catch {
+      invalidSitemapError = `invalid sitemap URL '${rawSitemapUrl}'`;
     }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+  }
+
+  let sitemap: SitemapReport | undefined;
+  if (invalidSitemapError !== undefined) {
     checks.push({
       id: 'seo.sitemap-xml',
       name: 'sitemap.xml validation',
       status: 'warn',
-      details: `Unable to fetch sitemap: ${message}`,
+      details: `Unable to fetch sitemap: ${invalidSitemapError}`,
     });
+  } else {
+    try {
+      const sitemapRes = await fetcher(sitemapUrl, fetchOpts);
+      if (sitemapRes.status === 200) {
+        sitemap = parseSitemapXml(sitemapRes.body);
+        if (sitemap.valid) {
+          checks.push({
+            id: 'seo.sitemap-xml',
+            name: 'sitemap.xml validation',
+            status: 'pass',
+            details: `Valid ${sitemap.kind} with ${sitemap.urlCount} entry(ies)`,
+          });
+        } else {
+          checks.push({
+            id: 'seo.sitemap-xml',
+            name: 'sitemap.xml validation',
+            status: 'fail',
+            details: sitemap.error ?? 'Invalid sitemap XML',
+          });
+          findings.push({
+            id: 'seo-sitemap-invalid',
+            ruleId: 'seo.sitemap-invalid',
+            severity: 'high',
+            title: 'Invalid sitemap.xml',
+            message: `${sitemapUrl} is not a valid sitemap: ${sitemap.error ?? 'parse failed'}.`,
+            location: { url: sitemapUrl },
+            remediation: 'Serve a valid XML <urlset> or <sitemapindex> with at least one <loc>.',
+          });
+        }
+      } else {
+        checks.push({
+          id: 'seo.sitemap-xml',
+          name: 'sitemap.xml validation',
+          status: 'warn',
+          details: `Sitemap ${sitemapUrl} returned HTTP ${sitemapRes.status}`,
+        });
+        findings.push({
+          id: 'seo-sitemap-missing',
+          ruleId: 'seo.sitemap-missing',
+          severity: 'low',
+          title: 'Sitemap unavailable',
+          message: `${sitemapUrl} returned HTTP ${sitemapRes.status}.`,
+          location: { url: sitemapUrl },
+          remediation: 'Publish an XML sitemap at /sitemap.xml and declare it in robots.txt.',
+        });
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      checks.push({
+        id: 'seo.sitemap-xml',
+        name: 'sitemap.xml validation',
+        status: 'warn',
+        details: `Unable to fetch sitemap: ${message}`,
+      });
+    }
   }
 
   return {

@@ -221,4 +221,46 @@ describe('webmaster CLI & EvidenceEnvelope', () => {
     expect(listed).toHaveLength(1);
     expect(listed[0]?.key).toBe('tls.provider');
   });
+
+  it('redacts secrets in EvidenceEnvelope output', async () => {
+    const secretToken = 'ghp_1234567890abcdefghij1234567890abcd';
+    const secretPassword = 'super-secret-password-value';
+    const out: string[] = [];
+    const code = await run(
+      [
+        'node',
+        'webmaster',
+        'seo',
+        `https://user:${secretPassword}@example.com/?api_key=${secretToken}`,
+        '--json',
+      ],
+      {
+        ...makeHealthyDeps(),
+        fetcher: async (url) => {
+          if (url.includes('/robots.txt')) {
+            return { url, status: 404, headers: {}, body: '' };
+          }
+          if (url.includes('/sitemap.xml')) {
+            return { url, status: 404, headers: {}, body: '' };
+          }
+          return {
+            url,
+            status: 200,
+            headers: {},
+            body: `<html><head><title>Leaked ${secretToken}</title></head><body><h1>Home</h1></body></html>`,
+          };
+        },
+        print: (line) => out.push(line),
+        printErr: () => undefined,
+      },
+    );
+
+    expect(code).toBe(0);
+    const rawOutput = out.join('\n');
+    expect(rawOutput).not.toContain(secretToken);
+    expect(rawOutput).not.toContain(secretPassword);
+    expect(rawOutput).toContain('[REDACTED]');
+    const parsed = EvidenceEnvelopeSchema.parse(JSON.parse(rawOutput));
+    expect(parsed.target).toContain('[REDACTED]');
+  });
 });

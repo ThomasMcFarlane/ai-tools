@@ -88,4 +88,32 @@ describe('auditRedirects', () => {
       expect.arrayContaining(['redirects.no-https-upgrade', 'redirects.non-200-final']),
     );
   });
+
+  it('rejects non-HTTP(S) redirect Location headers', async () => {
+    const fetcher: HttpFetcher = async (url) => ({
+      url,
+      status: 302,
+      headers: { location: 'file:///etc/passwd' },
+      body: '',
+    });
+
+    const result = await auditRedirects('https://example.com/', { fetcher });
+    const fetchCheck = result.checks.find((c) => c.id === 'redirects.fetch');
+    expect(fetchCheck?.status).toBe('error');
+    expect(fetchCheck?.details).toContain("unsupported redirect Location scheme 'file:'");
+  });
+
+  it('blocks redirects to loopback and private IP targets by default', async () => {
+    const fetcher: HttpFetcher = async (url) => ({
+      url,
+      status: 302,
+      headers: { location: 'http://127.0.0.1/admin' },
+      body: '',
+    });
+
+    const result = await auditRedirects('https://example.com/', { fetcher });
+    const fetchCheck = result.checks.find((c) => c.id === 'redirects.fetch');
+    expect(fetchCheck?.status).toBe('error');
+    expect(fetchCheck?.details).toContain('127.0.0.1');
+  });
 });

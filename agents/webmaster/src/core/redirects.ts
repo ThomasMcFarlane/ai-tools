@@ -2,6 +2,7 @@ import type { EvidenceCheck, EvidenceFinding } from '@ai-tools/agent-kit';
 import {
   defaultHttpFetcher,
   getHeader,
+  isPrivateOrLoopbackHost,
   normalizeUrl,
   WebmasterError,
   type AuditSectionResult,
@@ -17,6 +18,7 @@ export interface RedirectHop {
 export interface RedirectAuditOptions {
   maxHops?: number;
   fetcher?: HttpFetcher;
+  allowPrivateTargets?: boolean;
 }
 
 export interface RedirectAuditResult extends AuditSectionResult {
@@ -43,6 +45,7 @@ async function traceChain(
   startUrl: string,
   maxHops: number,
   fetcher: HttpFetcher,
+  allowPrivateTargets = false,
 ): Promise<TraceResult> {
   const hops: RedirectHop[] = [];
   const visited = new Set<string>();
@@ -52,7 +55,11 @@ async function traceChain(
     visited.add(currentUrl);
     let response;
     try {
-      response = await fetcher(currentUrl, { redirect: 'manual' });
+      response = await fetcher(currentUrl, {
+        redirect: 'manual',
+        maxBytes: 0,
+        ...(allowPrivateTargets ? { allowPrivateTargets: true } : {}),
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return {
@@ -86,9 +93,9 @@ async function traceChain(
       };
     }
 
-    let nextUrl: string;
+    let resolved: URL;
     try {
-      nextUrl = new URL(location, currentUrl).toString();
+      resolved = new URL(location, currentUrl);
     } catch {
       return {
         hops,
@@ -99,6 +106,30 @@ async function traceChain(
         error: `invalid redirect Location header '${location}'`,
       };
     }
+
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return {
+        hops,
+        finalUrl: currentUrl,
+        finalStatus: response.status,
+        loopDetected: false,
+        maxHopsExceeded: false,
+        error: `unsupported redirect Location scheme '${resolved.protocol}'`,
+      };
+    }
+
+    if (!allowPrivateTargets && isPrivateOrLoopbackHost(resolved.hostname)) {
+      return {
+        hops,
+        finalUrl: currentUrl,
+        finalStatus: response.status,
+        loopDetected: false,
+        maxHopsExceeded: false,
+        error: `blocked redirect to private, link-local or loopback host '${resolved.hostname}'`,
+      };
+    }
+
+    const nextUrl = resolved.toString();
 
     if (visited.has(nextUrl)) {
       return {
@@ -150,10 +181,11 @@ export async function auditRedirects(
   const startUrl = parsed.toString();
   const fetcher = opts.fetcher ?? defaultHttpFetcher;
 
+  const allowPrivateTargets = opts.allowPrivateTargets ?? false;
   const checks: EvidenceCheck[] = [];
   const findings: EvidenceFinding[] = [];
 
-  const trace = await traceChain(startUrl, maxHops, fetcher);
+  const trace = await traceChain(startUrl, maxHops, fetcher, allowPrivateTargets);
 
   if (trace.error !== undefined) {
     checks.push({
@@ -260,7 +292,7 @@ export async function auditRedirects(
 
   const finalParsed = new URL(trace.finalUrl);
   if (parsed.protocol === 'http:') {
-    if (finalParsed.protocol === 'https:') {
+    if (!trace.loopDetected && !trace.maxHopsExceeded && finalParsed.protocol === 'https:') {
       checks.push({
         id: 'redirects.https-upgrade',
         name: 'HTTP to HTTPS upgrade',
@@ -287,7 +319,12 @@ export async function auditRedirects(
   } else {
     const httpProbeUrl = new URL(startUrl);
     httpProbeUrl.protocol = 'http:';
-    const httpTrace = await traceChain(httpProbeUrl.toString(), maxHops, fetcher);
+    const httpTrace = await traceChain(
+      httpProbeUrl.toString(),
+      maxHops,
+      fetcher,
+      allowPrivateTargets,
+    );
     if (httpTrace.error !== undefined) {
       checks.push({
         id: 'redirects.https-upgrade',
@@ -295,7 +332,11 @@ export async function auditRedirects(
         status: 'skip',
         details: `HTTP probe unavailable (${httpTrace.error})`,
       });
-    } else if (new URL(httpTrace.finalUrl).protocol === 'https:') {
+    } else if (
+      !httpTrace.loopDetected &&
+      !httpTrace.maxHopsExceeded &&
+      new URL(httpTrace.finalUrl).protocol === 'https:'
+    ) {
       checks.push({
         id: 'redirects.https-upgrade',
         name: 'HTTP to HTTPS upgrade',
@@ -324,7 +365,7 @@ export async function auditRedirects(
   const altHost = counterpartHost(finalParsed.hostname);
   const altUrl = new URL(trace.finalUrl);
   altUrl.hostname = altHost;
-  const altTrace = await traceChain(altUrl.toString(), maxHops, fetcher);
+  const altTrace = await traceChain(altUrl.toString(), maxHops, fetcher, allowPrivateTargets);
   if (altTrace.error !== undefined) {
     checks.push({
       id: 'redirects.apex-www',

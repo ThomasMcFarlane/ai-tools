@@ -21,6 +21,7 @@ export interface WebmasterAuditOptions {
   fetcher?: HttpFetcher;
   readFile?: (path: string) => string;
   isLocalFile?: boolean;
+  allowPrivateTargets?: boolean;
   minDays?: number;
   warnDays?: number;
   maxHops?: number;
@@ -94,6 +95,7 @@ export async function runTlsAudit(
     probe: opts.tlsProbe,
     fetcher: opts.fetcher,
     now,
+    allowPrivateTargets: opts.allowPrivateTargets,
   });
   const finishedAt = now().toISOString();
   return wrapEnvelope('tls', result.url, startedAt, finishedAt, result.checks, result.findings, {
@@ -110,6 +112,7 @@ export async function runRedirectsAudit(
   const result = await auditRedirects(url, {
     maxHops: opts.maxHops,
     fetcher: opts.fetcher,
+    allowPrivateTargets: opts.allowPrivateTargets,
   });
   const finishedAt = now().toISOString();
   return wrapEnvelope(
@@ -133,6 +136,7 @@ export async function runSeoAudit(
     fetcher: opts.fetcher,
     readFile: opts.readFile,
     isLocalFile: opts.isLocalFile,
+    allowPrivateTargets: opts.allowPrivateTargets,
   });
   const finishedAt = now().toISOString();
   return wrapEnvelope('seo', result.target, startedAt, finishedAt, result.checks, result.findings, {
@@ -155,14 +159,18 @@ export async function runFullAudit(
       probe: opts.tlsProbe,
       fetcher: opts.fetcher,
       now,
+      allowPrivateTargets: opts.allowPrivateTargets,
     }),
     auditRedirects(url, {
       maxHops: opts.maxHops,
       fetcher: opts.fetcher,
+      allowPrivateTargets: opts.allowPrivateTargets,
     }),
     auditSeo(url, {
       fetcher: opts.fetcher,
       readFile: opts.readFile,
+      isLocalFile: false,
+      allowPrivateTargets: opts.allowPrivateTargets,
     }),
   ]);
 

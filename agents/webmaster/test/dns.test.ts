@@ -100,4 +100,51 @@ describe('auditDns', () => {
     expect(result.checks.find((c) => c.id === 'dns.resolution')?.status).toBe('error');
     expect(result.findings.some((f) => f.ruleId === 'dns.lookup-error')).toBe(true);
   });
+
+  it('reports error status on partial DNS SERVFAIL when no address records are returned', async () => {
+    const resolver: DnsResolver = {
+      resolve4: async () => {
+        throw new Error('queryA SERVFAIL example.com');
+      },
+      resolve6: async () => {
+        throw makeNoDataError();
+      },
+      resolveCname: async () => {
+        throw makeNoDataError();
+      },
+      resolveMx: async () => [],
+      resolveTxt: async () => [],
+    };
+    const result = await auditDns('example.com', { resolver });
+    expect(result.checks.find((c) => c.id === 'dns.resolution')?.status).toBe('error');
+    expect(result.findings.some((f) => f.ruleId === 'dns.lookup-error')).toBe(true);
+  });
+
+  it('fails when multiple DMARC records exist and parses semicolon-delimited p= tag', async () => {
+    const multiDmarcResolver: DnsResolver = {
+      ...makeHealthyResolver(),
+      resolveTxt: async (hostname) => {
+        if (hostname === '_dmarc.example.com') {
+          return [['v=DMARC1; p=reject'], ['v=DMARC1; p=quarantine']];
+        }
+        return [['v=spf1 -all']];
+      },
+    };
+    const multiResult = await auditDns('example.com', { resolver: multiDmarcResolver });
+    expect(multiResult.checks.find((c) => c.id === 'dns.dmarc')?.status).toBe('fail');
+    expect(multiResult.findings.some((f) => f.ruleId === 'dns.dmarc-multiple')).toBe(true);
+
+    const spOnlyResolver: DnsResolver = {
+      ...makeHealthyResolver(),
+      resolveTxt: async (hostname) => {
+        if (hostname === '_dmarc.example.com') {
+          return [['v=DMARC1; sp=reject; rua=mailto:dmarc@example.com']];
+        }
+        return [['v=spf1 -all']];
+      },
+    };
+    const spOnlyResult = await auditDns('example.com', { resolver: spOnlyResolver });
+    expect(spOnlyResult.checks.find((c) => c.id === 'dns.dmarc')?.status).toBe('fail');
+    expect(spOnlyResult.findings.some((f) => f.ruleId === 'dns.dmarc-invalid')).toBe(true);
+  });
 });

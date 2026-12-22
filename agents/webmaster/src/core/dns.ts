@@ -107,7 +107,7 @@ export async function auditDns(
       details: `A=${a.length}, AAAA=${aaaa.length}, CNAME=${cname.length}`,
       metadata: { a, aaaa, cname },
     });
-  } else if (resolutionErrors.length === 3) {
+  } else if (resolutionErrors.length > 0) {
     checks.push({
       id: 'dns.resolution',
       name: 'DNS address resolution',
@@ -227,10 +227,42 @@ export async function auditDns(
       location: { url: `dns://_dmarc.${domain}` },
       remediation: 'Publish a DMARC TXT record at _dmarc.<domain> with an explicit policy.',
     });
+  } else if (dmarcRecords.length > 1) {
+    checks.push({
+      id: 'dns.dmarc',
+      name: 'DNS DMARC record',
+      status: 'fail',
+      details: `Found ${dmarcRecords.length} DMARC records at _dmarc.${domain} (RFC 7489 permits at most one)`,
+    });
+    findings.push({
+      id: 'dns-dmarc-multiple',
+      ruleId: 'dns.dmarc-multiple',
+      severity: 'high',
+      title: 'Multiple DMARC records published',
+      message: `_dmarc.${domain} publishes ${dmarcRecords.length} v=DMARC1 TXT records.`,
+      location: { url: `dns://_dmarc.${domain}` },
+      remediation: 'Publish a single v=DMARC1 TXT record at _dmarc.<domain>.',
+    });
   } else {
     const primary = dmarcRecords[0] ?? '';
-    const policyMatch = /\bp\s*=\s*(none|quarantine|reject)\b/i.exec(primary);
-    const policy = policyMatch?.[1]?.toLowerCase();
+    let policy: string | undefined;
+    for (const part of primary.split(';')) {
+      const trimmedPart = part.trim();
+      if (trimmedPart === '') continue;
+      const eqIdx = trimmedPart.indexOf('=');
+      if (eqIdx === -1) continue;
+      const tag = trimmedPart.slice(0, eqIdx).trim().toLowerCase();
+      if (tag === 'p') {
+        const val = trimmedPart
+          .slice(eqIdx + 1)
+          .trim()
+          .toLowerCase();
+        if (val === 'none' || val === 'quarantine' || val === 'reject') {
+          policy = val;
+        }
+        break;
+      }
+    }
     if (policy === 'quarantine' || policy === 'reject') {
       checks.push({
         id: 'dns.dmarc',

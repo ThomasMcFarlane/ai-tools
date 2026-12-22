@@ -27,6 +27,7 @@ export interface TlsAuditOptions {
   probe?: TlsProbe;
   fetcher?: HttpFetcher;
   now?: () => Date;
+  allowPrivateTargets?: boolean;
 }
 
 export interface TlsAuditResult extends AuditSectionResult {
@@ -169,10 +170,69 @@ export async function auditTls(
     return { url: httpsUrl.toString(), hostname, port, checks, findings };
   }
 
+  if (cert.authorized === false) {
+    const reason =
+      cert.authorizationError !== undefined && cert.authorizationError.trim() !== ''
+        ? cert.authorizationError
+        : 'untrusted certificate chain';
+    checks.push({
+      id: 'tls.cert-trust',
+      name: 'TLS certificate trust',
+      status: 'fail',
+      details: `Certificate is not trusted (${reason})`,
+      metadata: { authorized: false, authorizationError: reason },
+    });
+    findings.push({
+      id: 'tls-cert-untrusted',
+      ruleId: 'tls.cert-untrusted',
+      severity: 'high',
+      title: 'Untrusted TLS certificate',
+      message: `Certificate for ${hostname} failed trust verification: ${reason}.`,
+      location: { url: httpsUrl.toString() },
+      remediation: 'Install a certificate issued by a trusted CA with the full intermediate chain.',
+    });
+  } else if (cert.authorized === true) {
+    checks.push({
+      id: 'tls.cert-trust',
+      name: 'TLS certificate trust',
+      status: 'pass',
+      details:
+        cert.issuer !== undefined && cert.issuer !== ''
+          ? `Trusted certificate chain (issuer: ${cert.issuer})`
+          : 'Trusted certificate chain',
+    });
+  }
+
+  const validFromMs = Date.parse(cert.validFrom);
   const validToMs = Date.parse(cert.validTo);
   let daysRemaining: number | undefined;
 
-  if (Number.isNaN(validToMs)) {
+  if (!Number.isNaN(validFromMs) && validFromMs > now.getTime()) {
+    if (!Number.isNaN(validToMs)) {
+      daysRemaining = Math.floor((validToMs - now.getTime()) / MS_PER_DAY);
+    }
+    checks.push({
+      id: 'tls.cert-expiry',
+      name: 'TLS certificate expiry',
+      status: 'fail',
+      details: `Certificate is not yet valid (validFrom: ${cert.validFrom})`,
+      metadata: {
+        validFrom: cert.validFrom,
+        validTo: cert.validTo,
+        ...(daysRemaining !== undefined ? { daysRemaining } : {}),
+      },
+    });
+    findings.push({
+      id: 'tls-cert-not-yet-valid',
+      ruleId: 'tls.cert-not-yet-valid',
+      severity: 'high',
+      title: 'TLS certificate is not yet valid',
+      message: `Certificate for ${hostname} is not valid until ${cert.validFrom}.`,
+      location: { url: httpsUrl.toString() },
+      remediation:
+        'Verify server clock synchronisation and deploy a currently valid TLS certificate.',
+    });
+  } else if (Number.isNaN(validToMs)) {
     checks.push({
       id: 'tls.cert-expiry',
       name: 'TLS certificate expiry',
@@ -229,7 +289,7 @@ export async function auditTls(
         id: 'tls-cert-expiry-warning',
         ruleId: 'tls.cert-expiry-warning',
         severity: 'medium',
-        title: 'TLS certificate expiring within 30 days',
+        title: `TLS certificate expiring within ${warnDays} days`,
         message: `Certificate for ${hostname} expires in ${daysRemaining} day(s).`,
         location: { url: httpsUrl.toString() },
         remediation: 'Schedule certificate renewal before expiry.',
@@ -303,15 +363,19 @@ export async function auditTls(
   }
 
   try {
-    const response = await fetcher(httpsUrl.toString(), { redirect: 'follow' });
+    const response = await fetcher(httpsUrl.toString(), {
+      redirect: 'follow',
+      maxBytes: 0,
+      ...(opts.allowPrivateTargets ? { allowPrivateTargets: true } : {}),
+    });
     const hsts = getHeader(response.headers, 'strict-transport-security');
     const xcto = getHeader(response.headers, 'x-content-type-options');
     const csp = getHeader(response.headers, 'content-security-policy');
     const referrerPolicy = getHeader(response.headers, 'referrer-policy');
 
-    if (hsts !== undefined && /max-age\s*=\s*(\d+)/i.test(hsts)) {
-      const match = /max-age\s*=\s*(\d+)/i.exec(hsts);
-      const maxAge = Number(match?.[1] ?? '0');
+    const hstsMatch = hsts !== undefined ? /max-age\s*=\s*"?(\d+)"?/i.exec(hsts) : null;
+    if (hsts !== undefined && hstsMatch !== null) {
+      const maxAge = Number(hstsMatch[1] ?? '0');
       if (maxAge >= 15_552_000) {
         checks.push({
           id: 'tls.header-hsts',

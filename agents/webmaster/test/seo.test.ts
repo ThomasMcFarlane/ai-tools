@@ -50,6 +50,28 @@ describe('parseHtmlSeo', () => {
     expect(report.h1Count).toBe(2);
     expect(report.jsonLd[0]?.valid).toBe(false);
   });
+
+  it('combines multiple meta robots tags and decodes &amp; last', () => {
+    const html = `<html><head>
+      <title>A &amp;lt; B &amp; C</title>
+      <meta name="robots" content="follow">
+      <meta name="robots" content="noindex">
+    </head><body><h1>Heading</h1></body></html>`;
+    const report = parseHtmlSeo(html);
+    expect(report.title).toBe('A &lt; B & C');
+    expect(report.robots).toBe('follow, noindex');
+    expect(report.noindex).toBe(true);
+  });
+
+  it('handles repeated unclosed HTML comments and tags in linear time', () => {
+    const adversarial = `${'<!-- '.repeat(20_000)}${'<title>'.repeat(20_000)}${'<h1>'.repeat(20_000)}`;
+    const start = performance.now();
+    const report = parseHtmlSeo(adversarial);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+    expect(report.title).toBeNull();
+    expect(report.h1Count).toBe(0);
+  });
 });
 
 describe('parseRobotsTxt', () => {
@@ -68,6 +90,35 @@ describe('parseRobotsTxt', () => {
 
     const allowed = parseRobotsTxt(robots, '/private/public-page');
     expect(allowed.disallowed).toBe(false);
+  });
+
+  it('preserves User-agent: * group across comment lines', () => {
+    const robots = [
+      'User-agent: *',
+      '# Internal comment inside wildcard group',
+      'Disallow: /secret/',
+      '# Another comment',
+      'Allow: /secret/public',
+    ].join('\n');
+
+    expect(parseRobotsTxt(robots, '/secret/data').disallowed).toBe(true);
+    expect(parseRobotsTxt(robots, '/secret/public').disallowed).toBe(false);
+  });
+
+  it('matches adversarial wildcard-heavy rules in under 100ms', () => {
+    const adversarialRule = `/${'a*'.repeat(30)}b$`;
+    const robots = `User-agent: *\nDisallow: ${adversarialRule}\n`;
+    const targetPath = `/${'a'.repeat(40)}c`;
+
+    const start = performance.now();
+    const result = parseRobotsTxt(robots, targetPath);
+    const elapsedMs = performance.now() - start;
+
+    expect(result.disallowed).toBe(false);
+    expect(elapsedMs).toBeLessThan(100);
+
+    const matchingPath = `/${'a'.repeat(40)}b`;
+    expect(parseRobotsTxt(robots, matchingPath).disallowed).toBe(true);
   });
 });
 
@@ -133,5 +184,29 @@ describe('auditSeo', () => {
     expect(result.checks.find((c) => c.id === 'seo.robots-txt')?.status).toBe('skip');
     expect(result.checks.find((c) => c.id === 'seo.sitemap-xml')?.status).toBe('skip');
     expect(result.findings).toHaveLength(0);
+  });
+
+  it('rejects non-HTTP(S) sitemap URLs from robots.txt and includes query strings in robots checks', async () => {
+    const fetchedUrls: string[] = [];
+    const fetcher: HttpFetcher = async (url) => {
+      fetchedUrls.push(url);
+      if (url === 'https://example.com/search?private=1') {
+        return { url, status: 200, headers: {}, body: HEALTHY_HTML };
+      }
+      if (url === 'https://example.com/robots.txt') {
+        return {
+          url,
+          status: 200,
+          headers: {},
+          body: 'User-agent: *\nDisallow: /search?private=1\nSitemap: file:///etc/passwd\n',
+        };
+      }
+      throw new Error(`unexpected URL ${url}`);
+    };
+
+    const result = await auditSeo('https://example.com/search?private=1', { fetcher });
+    expect(fetchedUrls).not.toContain('file:///etc/passwd');
+    expect(result.checks.find((c) => c.id === 'seo.robots-txt')?.status).toBe('fail');
+    expect(result.checks.find((c) => c.id === 'seo.sitemap-xml')?.status).toBe('warn');
   });
 });
