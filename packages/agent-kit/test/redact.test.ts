@@ -136,8 +136,13 @@ describe('redactSecrets', () => {
     );
   });
 
+  it('redacts short mixed-case Basic base64 tokens while preserving English prose', () => {
+    expect(redactSecrets('Basic dXNlcjpwYXNz')).toBe('Basic [REDACTED]');
+    expect(redactSecrets('Basic authentication failed')).toBe('Basic authentication failed');
+  });
+
   it('completes quickly on adversarial repeated token-like strings without ReDoS', () => {
-    const input = 'a-token-'.repeat(2000) + 'end';
+    const input = 'a-token-'.repeat(5000) + 'end';
     const started = performance.now();
     const out = redactSecrets(input);
     const elapsedMs = performance.now() - started;

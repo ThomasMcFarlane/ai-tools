@@ -8,7 +8,8 @@ const AUTH_HEADER_PATTERN =
 
 const BEARER_OR_BASIC_PATTERN = /\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{8,})/g;
 
-const URL_USERINFO_PATTERN = /\b([a-z][a-z0-9+.-]*:\/\/[^/\s:@'"]+:)(?:[^/\s@'"]+)@/gi;
+const URL_USERINFO_PATTERN =
+  /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}:\/\/[^/\s:@'"]+:)(?:[^/\s@'"]+)@/gi;
 
 const ASSIGNMENT_PATTERN =
   /(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{0,64}(?:api[_-]?key|token|secret|password|passwd|private[_-]?key)[A-Za-z0-9_.-]{0,64})(["']?\s*[:=]\s*)(?:(")[^"\r\n]+"|(')[^'\r\n]+'|([^\s'"\r\n,;}{&#]+))/gi;
@@ -40,7 +41,7 @@ function isLikelyCredentialToken(scheme: string, token: string): boolean {
     if (!/^[A-Za-z0-9+/=-]+$/.test(token)) {
       return false;
     }
-    return /[0-9+/=-]/.test(token) || (token.length >= 16 && !isPlainAlphaWord(token));
+    return /[0-9+/=-]/.test(token) || !isPlainAlphaWord(token);
   }
   return /[0-9._~+/=-]/.test(token) || token.length >= 20;
 }
