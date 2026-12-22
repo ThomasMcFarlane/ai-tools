@@ -84,6 +84,56 @@ describe('secrets scanner', () => {
     expect(exampleEnvFindings).toHaveLength(0);
   });
 
+  it('detects unprefixed variable names in .env files', () => {
+    const bareSecret = joinParts('k8M3pQ7xR4vL8nW3zB', '11');
+    const barePassword = joinParts('P@ssW0rd9xR4vL8nW3', '22');
+    const bareToken = joinParts('t0k3nQ7xR4vL8nW3zB', '33');
+    const bareDsn = joinParts('https://dsn.example.com/p9Q8r7S6t5U4', '78');
+
+    const envContent = [
+      `SECRET=${bareSecret}`,
+      `PASSWORD=${barePassword}`,
+      `TOKEN=${bareToken}`,
+      `DSN=${bareDsn}`,
+    ].join('\n');
+
+    const findings = scanContentForSecrets('.env', envContent);
+    expect(findings.filter((f) => f.ruleId === 'secret.dotenv-leak')).toHaveLength(4);
+    const serialised = JSON.stringify(findings);
+    for (const raw of [bareSecret, barePassword, bareToken, bareDsn]) {
+      expect(serialised).not.toContain(raw);
+    }
+  });
+
+  it('redacts secrets crossing the 200-char boundary and multiple secrets on the same line', () => {
+    const awsKey = joinParts('AKIA', '9Z8Y7X6W5V4U3T2S');
+    const jwtToken = joinParts(
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9',
+      '.',
+      'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkV4YW1wbGUgVXNlciJ9',
+      '.',
+      'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+    );
+    const longPrefix = 'const padding = "' + 'a'.repeat(155) + '"; const key = "';
+    const boundaryLine = `${longPrefix}${awsKey}";`;
+
+    const boundaryFindings = scanContentForSecrets('src/long.ts', boundaryLine);
+    expect(boundaryFindings).toHaveLength(1);
+    const boundarySnippet = boundaryFindings[0]?.snippet ?? '';
+    expect(boundarySnippet).not.toContain('AKIA');
+    expect(boundarySnippet).not.toContain(awsKey.slice(0, 8));
+    expect(boundarySnippet).toContain('[REDACTED]');
+
+    const multiLine = `const creds = { aws: "${awsKey}", jwt: "${jwtToken}" };`;
+    const multiFindings = scanContentForSecrets('src/multi.ts', multiLine);
+    expect(multiFindings.length).toBeGreaterThanOrEqual(2);
+    for (const finding of multiFindings) {
+      expect(finding.snippet).not.toContain(awsKey);
+      expect(finding.snippet).not.toContain(jwtToken);
+      expect(finding.snippet).toContain('[REDACTED]');
+    }
+  });
+
   it('computes Shannon entropy accurately', () => {
     expect(shannonEntropy('')).toBe(0);
     expect(shannonEntropy('aaaaaaaaaa')).toBe(0);

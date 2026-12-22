@@ -165,4 +165,107 @@ describe('dependency and lockfile checks', () => {
     expect(result.findings).toHaveLength(0);
     expect(result.checks.find((c) => c.id === 'deps.npm-audit')?.status).toBe('skip');
   });
+
+  it('reports error status when npm audit returns an error payload or missing keys on non-zero exit', async () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, 'package.json'), '{}');
+    writeFileSync(join(dir, 'package-lock.json'), '{}');
+
+    const errorPayloadRunner: ExecRunner = {
+      async run(cmd, args) {
+        return okResult(
+          cmd,
+          args,
+          JSON.stringify({
+            error: {
+              code: 'ENOLOCK',
+              summary: 'audit command requires an existing lockfile',
+            },
+          }),
+          1,
+        );
+      },
+    };
+
+    const res1 = await runDependencyChecks(dir, { execRunner: errorPayloadRunner });
+    const npmCheck1 = res1.checks.find((c) => c.id === 'deps.npm-audit');
+    expect(npmCheck1?.status).toBe('error');
+    expect(npmCheck1?.details).toContain('ENOLOCK');
+
+    const missingKeysRunner: ExecRunner = {
+      async run(cmd, args) {
+        return okResult(cmd, args, JSON.stringify({ message: 'unexpected' }), 1);
+      },
+    };
+
+    const res2 = await runDependencyChecks(dir, { execRunner: missingKeysRunner });
+    expect(res2.checks.find((c) => c.id === 'deps.npm-audit')?.status).toBe('error');
+  });
+
+  it('reports error status with redacted details on non-zero exit with empty stdout', async () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, 'package.json'), '{}');
+    writeFileSync(join(dir, 'package-lock.json'), '{}');
+    writeFileSync(join(dir, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    writeFileSync(join(dir, 'Cargo.lock'), '# lock\n');
+    writeFileSync(join(dir, 'requirements.txt'), 'requests==2.31.0\n');
+
+    const leakedToken = ['ghp_', 'z9Y8x7W6v5U4t3S2r1Q0p9O8n7M6l5K4j3I2'].join('');
+
+    const runner: ExecRunner = {
+      async run(cmd, args) {
+        return {
+          command: cmd,
+          args: [...args],
+          exitCode: 1,
+          signal: null,
+          stdout: '',
+          stderr: `network failure auth=${leakedToken}`,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          durationMs: 4,
+        };
+      },
+    };
+
+    const result = await runDependencyChecks(dir, { execRunner: runner });
+    for (const id of ['deps.npm-audit', 'deps.cargo-audit', 'deps.pip-audit']) {
+      const check = result.checks.find((c) => c.id === id);
+      expect(check?.status).toBe('error');
+      expect(check?.details).not.toContain(leakedToken);
+      expect(check?.details).toContain('[REDACTED]');
+    }
+  });
+
+  it('skips cargo audit when subcommand is missing and skips pip-audit when requirements.txt is absent', async () => {
+    const dir = makeTempDir();
+    writeFileSync(join(dir, 'Cargo.toml'), '[package]\nname = "demo"\n');
+    writeFileSync(join(dir, 'Cargo.lock'), '# lock\n');
+    writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "demo"\n');
+
+    const calls: string[] = [];
+    const runner: ExecRunner = {
+      async run(cmd, args) {
+        calls.push(cmd);
+        return {
+          command: cmd,
+          args: [...args],
+          exitCode: 101,
+          signal: null,
+          stdout: '',
+          stderr: 'error: no such command: `audit`',
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          timedOut: false,
+          durationMs: 2,
+        };
+      },
+    };
+
+    const result = await runDependencyChecks(dir, { execRunner: runner });
+    expect(calls).toEqual(['cargo']);
+    expect(result.checks.find((c) => c.id === 'deps.cargo-audit')?.status).toBe('skip');
+    expect(result.checks.find((c) => c.id === 'deps.pip-audit')?.status).toBe('skip');
+  });
 });

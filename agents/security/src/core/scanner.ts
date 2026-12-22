@@ -23,6 +23,7 @@ export interface ScanExecutionResult {
 
 export interface ScanPathOptions {
   targetPath: string;
+  cwd?: string;
   includeDeps?: boolean;
   failOn?: Severity;
   execRunner?: ExecRunner;
@@ -80,7 +81,7 @@ export async function runScan(opts: ScanPathOptions): Promise<ScanExecutionResul
   const failOn = opts.failOn ?? 'high';
   const targetAbs = resolve(opts.targetPath);
 
-  const collected = collectTargetFiles(targetAbs);
+  const collected = collectTargetFiles(targetAbs, { baseDir: opts.cwd });
   const checks: EvidenceCheck[] = [];
   const findings: EvidenceFinding[] = [];
 
@@ -151,7 +152,7 @@ export function runSecretsScan(
   const failOn = opts.failOn ?? 'high';
   const targetAbs = resolve(opts.targetPath);
 
-  const collected = collectTargetFiles(targetAbs);
+  const collected = collectTargetFiles(targetAbs, { baseDir: opts.cwd });
   const secretsStart = Date.now();
   const secretFindings = scanFilesForSecrets(collected.files);
 

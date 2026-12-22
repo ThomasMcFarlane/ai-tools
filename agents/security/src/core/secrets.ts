@@ -178,7 +178,7 @@ const SECRET_RULES: readonly SecretRule[] = [
     severity: 'high',
     title: 'Secret value in .env file',
     pattern:
-      /^[ \t]*(?:export[ \t]+)?([A-Z0-9_]{1,64}(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|DSN)[A-Z0-9_]{0,32})[ \t]*=[ \t]*["']?([^\s'"#]{8,256})["']?/gim,
+      /^[ \t]*(?:export[ \t]+)?([A-Z0-9_]{0,64}(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|DSN)[A-Z0-9_]{0,32})[ \t]*=[ \t]*["']?([^\s'"#]{8,256})["']?/gim,
     secretGroup: 2,
     minEntropy: 2.8,
     envFileOnly: true,
@@ -187,16 +187,16 @@ const SECRET_RULES: readonly SecretRule[] = [
   },
 ];
 
-function redactLineWithMatch(line: string, matchedSecret: string): string {
-  const extraPatterns: RegExp[] = [];
-  if (matchedSecret.length >= 4) {
-    extraPatterns.push(new RegExp(escapeRegExp(matchedSecret), 'g'));
+function redactLineWithMatches(line: string, matchedSecrets: readonly string[]): string {
+  const uniqueSecrets = Array.from(new Set(matchedSecrets.filter((s) => s.length >= 4)));
+  const extraPatterns = uniqueSecrets.map((secret) => new RegExp(escapeRegExp(secret), 'g'));
+  let redacted = redactSecrets(line, extraPatterns);
+  for (const secret of uniqueSecrets) {
+    if (redacted.includes(secret)) {
+      redacted = redacted.split(secret).join('[REDACTED]');
+    }
   }
-  const redacted = redactSecrets(trimSnippet(line), extraPatterns);
-  if (matchedSecret.length >= 4 && redacted.includes(matchedSecret)) {
-    return redacted.split(matchedSecret).join('[REDACTED]');
-  }
-  return redacted;
+  return trimSnippet(redacted);
 }
 
 export function scanLinesForSecrets(
@@ -214,6 +214,7 @@ export function scanLinesForSecrets(
         : entry.text;
 
     let specificRuleMatchedOnLine = false;
+    const lineMatches: Array<{ rule: SecretRule; matchedSecret: string; column: number }> = [];
 
     for (const rule of SECRET_RULES) {
       if (rule.envFileOnly === true && !isEnvFile) continue;
@@ -246,32 +247,44 @@ export function scanLinesForSecrets(
           specificRuleMatchedOnLine = true;
         }
 
-        const column = match.index + 1;
-        const snippet = redactLineWithMatch(bounded, matchedSecret);
-
-        findings.push({
-          id: makeFindingId(rule.ruleId, relPath, entry.line, String(column)),
-          ruleId: rule.ruleId,
-          severity: rule.severity,
-          title: rule.title,
-          message: `${rule.title} in ${relPath} at line ${entry.line}.`,
-          location: {
-            path: relPath,
-            line: entry.line,
-            column,
-          },
-          snippet,
-          remediation: rule.remediation,
-          metadata: {
-            category: 'secrets',
-            entropy: Number(shannonEntropy(matchedSecret).toFixed(2)),
-          },
+        lineMatches.push({
+          rule,
+          matchedSecret,
+          column: match.index + 1,
         });
 
         if (match.index === regex.lastIndex) {
           regex.lastIndex += 1;
         }
       }
+    }
+
+    if (lineMatches.length === 0) continue;
+
+    const snippet = redactLineWithMatches(
+      bounded,
+      lineMatches.map((item) => item.matchedSecret),
+    );
+
+    for (const item of lineMatches) {
+      findings.push({
+        id: makeFindingId(item.rule.ruleId, relPath, entry.line, String(item.column)),
+        ruleId: item.rule.ruleId,
+        severity: item.rule.severity,
+        title: item.rule.title,
+        message: `${item.rule.title} in ${relPath} at line ${entry.line}.`,
+        location: {
+          path: relPath,
+          line: entry.line,
+          column: item.column,
+        },
+        snippet,
+        remediation: item.rule.remediation,
+        metadata: {
+          category: 'secrets',
+          entropy: Number(shannonEntropy(item.matchedSecret).toFixed(2)),
+        },
+      });
     }
   }
 

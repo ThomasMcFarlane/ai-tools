@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -249,5 +249,40 @@ describe('security-agent CLI', () => {
     const listed = JSON.parse(listOut.join('\n')) as Array<{ key: string }>;
     expect(listed).toHaveLength(1);
     expect(listed[0]?.key).toBe('secret.false-positive');
+  });
+
+  it('resolves relative CLI paths against injected deps.cwd() and preserves workflow path matching for single files', async () => {
+    const dir = makeTempDir();
+    const workflowsDir = join(dir, '.github', 'workflows');
+    mkdirSync(workflowsDir, { recursive: true });
+    writeFileSync(
+      join(workflowsDir, 'ci.yml'),
+      [
+        'name: CI',
+        'on: [pull_request]',
+        'jobs:',
+        '  test:',
+        '    runs-on: ubuntu-latest',
+        '    steps:',
+        '      - run: echo "${{ github.event.pull_request.title }}"',
+      ].join('\n'),
+    );
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await run(
+      ['node', 'security-agent', 'scan', '.github/workflows/ci.yml', '--json'],
+      {
+        cwd: () => dir,
+        print: (t) => out.push(t),
+        printErr: (t) => err.push(t),
+      },
+    );
+
+    expect(code).toBe(1);
+    expect(err).toHaveLength(0);
+    const parsed = EvidenceEnvelopeSchema.parse(JSON.parse(out.join('\n')));
+    expect(parsed.findings.some((f) => f.ruleId === 'sast.gha-script-injection')).toBe(true);
+    expect(parsed.findings[0]?.location?.path).toBe('.github/workflows/ci.yml');
   });
 });

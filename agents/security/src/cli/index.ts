@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Command, CommanderError } from 'commander';
 import {
@@ -90,7 +91,8 @@ export function buildProgram(ctx: CliContext): Command {
       async (targetArg: string, flags: { deps?: boolean; failOn?: string; json?: boolean }) => {
         const failOn = parseFailOn(flags.failOn);
         const result = await runScan({
-          targetPath: targetArg === '.' ? deps.cwd() : targetArg,
+          targetPath: resolve(deps.cwd(), targetArg),
+          cwd: deps.cwd(),
           includeDeps: flags.deps === true,
           failOn,
           execRunner: deps.execRunner,
@@ -147,7 +149,8 @@ export function buildProgram(ctx: CliContext): Command {
     .action((targetArg: string, flags: { failOn?: string; json?: boolean }) => {
       const failOn = parseFailOn(flags.failOn);
       const result = runSecretsScan({
-        targetPath: targetArg === '.' ? deps.cwd() : targetArg,
+        targetPath: resolve(deps.cwd(), targetArg),
+        cwd: deps.cwd(),
         failOn,
         now: deps.now,
       });
@@ -172,7 +175,7 @@ export function buildProgram(ctx: CliContext): Command {
     .action(async (targetArg: string, flags: { failOn?: string; json?: boolean }) => {
       const failOn = parseFailOn(flags.failOn);
       const result = await runDepsScan({
-        targetPath: targetArg === '.' ? deps.cwd() : targetArg,
+        targetPath: resolve(deps.cwd(), targetArg),
         failOn,
         execRunner: deps.execRunner,
         now: deps.now,

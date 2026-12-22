@@ -85,7 +85,7 @@ const SAST_RULES: readonly SastRule[] = [
     severity: 'high',
     title: 'SQL query built with string interpolation',
     pattern:
-      /\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^`\r\n]{0,200}\$\{[^}\r\n]{1,120}\}/i,
+      /\b(?:(?:SELECT\b[^`\r\n]{1,120}\bFROM|UPDATE\b[^`\r\n]{1,80}\bSET|INSERT\s+INTO|DELETE\s+FROM)\b[^`\r\n]{0,200}\$\{[^}\r\n]{1,120}\}|(?:SELECT\b[^`\r\n]{0,80}\$\{[^}\r\n]{1,120}\}[^`\r\n]{0,80}\bFROM|UPDATE\b[^`\r\n]{0,80}\$\{[^}\r\n]{1,120}\}[^`\r\n]{0,80}\bSET)\b)/i,
     fileMatcher: isCodeFile,
     remediation:
       'Use parameterised queries or prepared statements instead of interpolating variables into SQL strings.',
@@ -159,7 +159,12 @@ function checkMultilineCors(relPath: string, lines: readonly NumberedLine[]): Ev
       if (j === i) continue;
       const nearby = lines[j] as NumberedLine;
       if (Math.abs(nearby.line - entry.line) > 5) continue;
+      if (isCommentLine(nearby.text)) continue;
       if (/\bcredentials\s*:\s*true\b/.test(nearby.text)) {
+        const boundedLine =
+          entry.text.length > MAX_SCAN_LINE_CHARS
+            ? entry.text.slice(0, MAX_SCAN_LINE_CHARS)
+            : entry.text;
         findings.push({
           id: makeFindingId('sast.wildcard-cors-credentials', relPath, entry.line, 'multiline'),
           ruleId: 'sast.wildcard-cors-credentials',
@@ -170,7 +175,7 @@ function checkMultilineCors(relPath: string, lines: readonly NumberedLine[]): Ev
             path: relPath,
             line: entry.line,
           },
-          snippet: redactSecrets(trimSnippet(entry.text)),
+          snippet: trimSnippet(redactSecrets(boundedLine)),
           remediation:
             'Use an explicit allow-list of trusted origins whenever Access-Control-Allow-Credentials is enabled.',
           metadata: {
@@ -185,6 +190,9 @@ function checkMultilineCors(relPath: string, lines: readonly NumberedLine[]): Ev
   return findings;
 }
 
+const GHA_RUN_LINE = /^([ \t]*)(-[ \t]+)?run[ \t]*:(.*)$/;
+const YAML_MAPPING_KEY = /^[A-Za-z0-9_-]+[ \t]*:/;
+
 export function scanLinesForSast(
   relPath: string,
   lines: readonly NumberedLine[],
@@ -193,6 +201,10 @@ export function scanLinesForSast(
   const applicableRules = SAST_RULES.filter((rule) => rule.fileMatcher(relPath));
   if (applicableRules.length === 0) return findings;
 
+  const workflowFile = isWorkflowFile(relPath);
+  let runBlockParentIndent: number | null = null;
+  let runBlockKeyIndent: number | null = null;
+
   for (const entry of lines) {
     if (entry.text.length === 0) continue;
     const bounded =
@@ -200,9 +212,47 @@ export function scanLinesForSast(
         ? entry.text.slice(0, MAX_SCAN_LINE_CHARS)
         : entry.text;
 
-    if (!isWorkflowFile(relPath) && isCommentLine(bounded)) continue;
+    if (workflowFile) {
+      const trimmed = bounded.trim();
+      if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
+    } else if (isCommentLine(bounded)) {
+      continue;
+    }
+
+    let inRunStep = false;
+    if (workflowFile) {
+      const trimmed = bounded.trimStart();
+      const indent = bounded.length - trimmed.length;
+
+      if (runBlockParentIndent !== null && runBlockKeyIndent !== null) {
+        if (
+          indent <= runBlockParentIndent ||
+          (indent <= runBlockKeyIndent && YAML_MAPPING_KEY.test(trimmed))
+        ) {
+          runBlockParentIndent = null;
+          runBlockKeyIndent = null;
+        }
+      }
+
+      const runMatch = GHA_RUN_LINE.exec(bounded);
+      if (runMatch !== null) {
+        const rest = (runMatch[3] ?? '').trim();
+        if (rest === '' || /^[|>][+-]?(?:[ \t]+#.*)?$/.test(rest)) {
+          runBlockParentIndent = indent;
+          runBlockKeyIndent = (runMatch[1]?.length ?? 0) + (runMatch[2]?.length ?? 0);
+          inRunStep = false;
+        } else {
+          runBlockParentIndent = null;
+          runBlockKeyIndent = null;
+          inRunStep = true;
+        }
+      } else {
+        inRunStep = runBlockParentIndent !== null;
+      }
+    }
 
     for (const rule of applicableRules) {
+      if (rule.ruleId === 'sast.gha-script-injection' && !inRunStep) continue;
       const match = rule.pattern.exec(bounded);
       if (match === null) continue;
       const column = match.index + 1;
@@ -217,7 +267,7 @@ export function scanLinesForSast(
           line: entry.line,
           column,
         },
-        snippet: redactSecrets(trimSnippet(bounded)),
+        snippet: trimSnippet(redactSecrets(bounded)),
         remediation: rule.remediation,
         metadata: {
           category: 'sast',

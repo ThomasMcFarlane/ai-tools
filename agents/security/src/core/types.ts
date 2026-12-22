@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import type { Severity } from '@ai-tools/agent-kit';
 
 export const AGENT_NAME = 'security';
@@ -78,7 +78,7 @@ function normaliseRelPath(filePath: string): string {
 
 export function collectTargetFiles(
   targetPath: string,
-  opts: { maxFileBytes?: number; ignoredDirs?: ReadonlySet<string> } = {},
+  opts: { maxFileBytes?: number; ignoredDirs?: ReadonlySet<string>; baseDir?: string } = {},
 ): CollectFilesResult {
   if (!existsSync(targetPath)) {
     throw new SecurityError(`target path does not exist: ${targetPath}`, 2);
@@ -98,9 +98,14 @@ export function collectTargetFiles(
     if (isBinaryBuffer(raw)) {
       return { files: [], skippedBinary: 1, skippedLarge: 0 };
     }
-    const name = normaliseRelPath(targetPath.split(/[\\/]/).pop() ?? targetPath);
+    const baseDir = opts.baseDir ?? process.cwd();
+    const rel = relative(baseDir, targetPath);
+    const relPath =
+      rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+        ? normaliseRelPath(rel)
+        : normaliseRelPath(targetPath);
     return {
-      files: [{ absPath: targetPath, relPath: name, content: raw.toString('utf8') }],
+      files: [{ absPath: targetPath, relPath, content: raw.toString('utf8') }],
       skippedBinary: 0,
       skippedLarge: 0,
     };

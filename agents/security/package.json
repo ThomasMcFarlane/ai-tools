@@ -29,8 +29,7 @@
   },
   "dependencies": {
     "@ai-tools/agent-kit": "^0.2.0",
-    "commander": "^12.1.0",
-    "zod": "^3.23.8"
+    "commander": "^12.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.7.5",

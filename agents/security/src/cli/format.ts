@@ -6,7 +6,7 @@ export function formatEnvelopeText(envelope: EvidenceEnvelope): string {
   if (envelope.checks.length > 0) {
     lines.push('Checks:');
     for (const check of envelope.checks) {
-      const detail = check.details ? ` — ${check.details}` : '';
+      const detail = check.details ? `: ${check.details}` : '';
       lines.push(`  - [${check.status}] ${check.name}${detail}`);
     }
   }

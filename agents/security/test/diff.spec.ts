@@ -71,9 +71,65 @@ describe('diff scanner', () => {
       execRunner: runner,
     });
     expect(calls).toEqual([
-      { cmd: 'git', args: ['diff', '--unified=0', '--no-color', 'origin/main...HEAD'] },
+      {
+        cmd: 'git',
+        args: [
+          'diff',
+          '--unified=0',
+          '--no-color',
+          '--no-ext-diff',
+          '--end-of-options',
+          'origin/main...HEAD',
+          '--',
+        ],
+      },
     ]);
     expect(result.targetLabel).toBe('origin/main...HEAD');
     expect(result.filesScanned).toBe(0);
+  });
+
+  it('rejects git refs that start with a dash, are empty/whitespace or contain control characters', async () => {
+    const runner: ExecRunner = {
+      async run() {
+        throw new Error('git must not be executed for invalid refs');
+      },
+    };
+
+    await expect(scanDiff({ base: '--output=/tmp/pwn', execRunner: runner })).rejects.toMatchObject(
+      {
+        exitCode: 2,
+      },
+    );
+    await expect(scanDiff({ head: '-u', execRunner: runner })).rejects.toMatchObject({
+      exitCode: 2,
+    });
+    await expect(scanDiff({ base: '   ', execRunner: runner })).rejects.toMatchObject({
+      exitCode: 2,
+    });
+    await expect(scanDiff({ base: 'main\n--ext-diff', execRunner: runner })).rejects.toMatchObject({
+      exitCode: 2,
+    });
+  });
+
+  it('preserves added lines starting with ++ and does not treat hunk lines as file headers', () => {
+    const diffText = [
+      'diff --git a/src/counter.ts b/src/counter.ts',
+      '--- a/src/counter.ts',
+      '+++ b/src/counter.ts',
+      '@@ -1,1 +1,3 @@',
+      '--- old comment',
+      '+++i;',
+      '+++ header-like text',
+      '+const done = true;',
+    ].join('\n');
+
+    const parsed = parseUnifiedDiff(diffText);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.path).toBe('src/counter.ts');
+    expect(parsed[0]?.addedLines).toEqual([
+      { line: 1, text: '++i;' },
+      { line: 2, text: '++ header-like text' },
+      { line: 3, text: 'const done = true;' },
+    ]);
   });
 });

@@ -8,7 +8,7 @@ export interface DiffFileAdditions {
   addedLines: NumberedLine[];
 }
 
-const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
 function stripDiffPrefix(rawPath: string): string {
   const cleaned = rawPath.split('\t')[0]?.trim() ?? rawPath.trim();
@@ -18,14 +18,75 @@ function stripDiffPrefix(rawPath: string): string {
   return cleaned;
 }
 
+function validateGitRef(label: 'base' | 'head', ref: string): string {
+  if (ref.trim().length === 0 || /\s/.test(ref)) {
+    throw new SecurityError(
+      `invalid git ${label} ref: ref must not be empty or contain whitespace`,
+      2,
+    );
+  }
+  for (let i = 0; i < ref.length; i += 1) {
+    const code = ref.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      throw new SecurityError(
+        `invalid git ${label} ref: ref must not contain control characters`,
+        2,
+      );
+    }
+  }
+  if (ref.startsWith('-')) {
+    throw new SecurityError(`invalid git ${label} ref '${ref}': ref must not start with '-'`, 2);
+  }
+  return ref;
+}
+
 export function parseUnifiedDiff(diffText: string): DiffFileAdditions[] {
   const filesByPath = new Map<string, NumberedLine[]>();
   let currentPath: string | null = null;
   let currentNewLine = 0;
+  let remainingOld = 0;
+  let remainingNew = 0;
   let inHunk = false;
 
   const lines = diffText.split(/\r?\n/);
   for (const rawLine of lines) {
+    if (inHunk) {
+      if (rawLine.startsWith('+')) {
+        if (currentPath !== null) {
+          filesByPath.get(currentPath)?.push({
+            line: currentNewLine,
+            text: rawLine.slice(1),
+          });
+        }
+        currentNewLine += 1;
+        if (remainingNew > 0) remainingNew -= 1;
+        if (remainingOld === 0 && remainingNew === 0) {
+          inHunk = false;
+        }
+        continue;
+      }
+      if (rawLine.startsWith('-')) {
+        if (remainingOld > 0) remainingOld -= 1;
+        if (remainingOld === 0 && remainingNew === 0) {
+          inHunk = false;
+        }
+        continue;
+      }
+      if (rawLine.startsWith(' ')) {
+        currentNewLine += 1;
+        if (remainingOld > 0) remainingOld -= 1;
+        if (remainingNew > 0) remainingNew -= 1;
+        if (remainingOld === 0 && remainingNew === 0) {
+          inHunk = false;
+        }
+        continue;
+      }
+      if (rawLine.startsWith('\\')) {
+        continue;
+      }
+      inHunk = false;
+    }
+
     if (rawLine.startsWith('diff --git ')) {
       currentPath = null;
       inHunk = false;
@@ -52,25 +113,11 @@ export function parseUnifiedDiff(diffText: string): DiffFileAdditions[] {
 
     const hunkMatch = HUNK_HEADER_PATTERN.exec(rawLine);
     if (hunkMatch !== null) {
-      currentNewLine = Number(hunkMatch[1]);
-      inHunk = true;
+      remainingOld = hunkMatch[1] !== undefined ? Number(hunkMatch[1]) : 1;
+      currentNewLine = Number(hunkMatch[2]);
+      remainingNew = hunkMatch[3] !== undefined ? Number(hunkMatch[3]) : 1;
+      inHunk = remainingOld > 0 || remainingNew > 0;
       continue;
-    }
-
-    if (!inHunk || currentPath === null) {
-      continue;
-    }
-
-    if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
-      filesByPath.get(currentPath)?.push({
-        line: currentNewLine,
-        text: rawLine.slice(1),
-      });
-      currentNewLine += 1;
-    } else if (rawLine.startsWith(' ')) {
-      currentNewLine += 1;
-    } else if (rawLine.startsWith('-') || rawLine.startsWith('\\')) {
-      // Removed line or "\ No newline at end of file": do not advance new-file line counter.
     }
   }
 
@@ -106,19 +153,28 @@ export async function scanDiff(opts: ScanDiffOptions = {}): Promise<ScanDiffResu
 
   if (diffText === undefined) {
     const execRunner = opts.execRunner ?? createExecRunner();
-    const args: string[] = ['diff', '--unified=0', '--no-color'];
-    if (opts.base !== undefined && opts.head !== undefined) {
-      args.push(`${opts.base}...${opts.head}`);
-      targetLabel = `${opts.base}...${opts.head}`;
-    } else if (opts.base !== undefined) {
-      args.push(opts.base);
-      targetLabel = `${opts.base}..WORKTREE`;
-    } else if (opts.head !== undefined) {
-      args.push(opts.head);
-      targetLabel = opts.head;
+    const args: string[] = [
+      'diff',
+      '--unified=0',
+      '--no-color',
+      '--no-ext-diff',
+      '--end-of-options',
+    ];
+    const baseRef = opts.base !== undefined ? validateGitRef('base', opts.base) : undefined;
+    const headRef = opts.head !== undefined ? validateGitRef('head', opts.head) : undefined;
+    if (baseRef !== undefined && headRef !== undefined) {
+      args.push(`${baseRef}...${headRef}`);
+      targetLabel = `${baseRef}...${headRef}`;
+    } else if (baseRef !== undefined) {
+      args.push(baseRef);
+      targetLabel = `${baseRef}..WORKTREE`;
+    } else if (headRef !== undefined) {
+      args.push(headRef);
+      targetLabel = headRef;
     } else {
       targetLabel = 'working-tree';
     }
+    args.push('--');
 
     let result;
     try {

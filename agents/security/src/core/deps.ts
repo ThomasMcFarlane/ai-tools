@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   createExecRunner,
+  redactSecrets,
   type EvidenceCheck,
   type EvidenceFinding,
   type ExecResult,
@@ -85,8 +86,27 @@ async function runAuditTool(
   }
 }
 
-function parseNpmAuditJson(stdout: string): EvidenceFinding[] {
+function formatToolErrorDetails(toolName: string, result: ExecResult): string {
+  const rawDetail = result.stderr.trim() || result.stdout.trim();
+  const redacted = rawDetail !== '' ? redactSecrets(rawDetail).slice(0, 300) : '';
+  const exitLabel = result.exitCode !== null ? `exit code ${result.exitCode}` : 'non-zero exit';
+  return redacted !== ''
+    ? `${toolName} failed (${exitLabel}): ${redacted}`
+    : `${toolName} failed with ${exitLabel} and no output.`;
+}
+
+function parseNpmAuditJson(
+  stdout: string,
+  exitCode: number | null,
+): { findings: EvidenceFinding[] } | { error: string } {
   const parsed = JSON.parse(stdout) as {
+    error?:
+      | string
+      | {
+          code?: string;
+          summary?: string;
+          detail?: string;
+        };
     vulnerabilities?: Record<
       string,
       {
@@ -108,9 +128,36 @@ function parseNpmAuditJson(stdout: string): EvidenceFinding[] {
     >;
   };
 
+  if (parsed.error !== undefined && parsed.error !== null) {
+    if (typeof parsed.error === 'string') {
+      return { error: `npm audit error: ${redactSecrets(parsed.error).slice(0, 300)}` };
+    }
+    const parts = [parsed.error.code, parsed.error.summary, parsed.error.detail].filter(
+      (part): part is string => typeof part === 'string' && part.trim() !== '',
+    );
+    const detail =
+      parts.length > 0 ? redactSecrets(parts.join(': ')).slice(0, 300) : 'unknown error';
+    return { error: `npm audit error: ${detail}` };
+  }
+
+  const hasVulnerabilities =
+    parsed.vulnerabilities !== undefined &&
+    parsed.vulnerabilities !== null &&
+    typeof parsed.vulnerabilities === 'object';
+  const hasAdvisories =
+    parsed.advisories !== undefined &&
+    parsed.advisories !== null &&
+    typeof parsed.advisories === 'object';
+
+  if (exitCode !== 0 && !hasVulnerabilities && !hasAdvisories) {
+    return {
+      error: `npm audit exited with code ${exitCode ?? 'unknown'} without vulnerabilities or advisories data.`,
+    };
+  }
+
   const findings: EvidenceFinding[] = [];
 
-  if (parsed.vulnerabilities && typeof parsed.vulnerabilities === 'object') {
+  if (hasVulnerabilities && parsed.vulnerabilities) {
     for (const [pkgKey, entry] of Object.entries(parsed.vulnerabilities)) {
       if (!entry || typeof entry !== 'object') continue;
       const pkgName = entry.name ?? pkgKey;
@@ -145,7 +192,7 @@ function parseNpmAuditJson(stdout: string): EvidenceFinding[] {
         },
       });
     }
-  } else if (parsed.advisories && typeof parsed.advisories === 'object') {
+  } else if (hasAdvisories && parsed.advisories) {
     for (const [advId, adv] of Object.entries(parsed.advisories)) {
       const pkgName = adv.module_name ?? 'unknown';
       const severity = normaliseSeverity(adv.severity);
@@ -166,7 +213,7 @@ function parseNpmAuditJson(stdout: string): EvidenceFinding[] {
     }
   }
 
-  return findings;
+  return { findings };
 }
 
 function severityFromCvss(cvss: unknown): Severity {
@@ -411,28 +458,51 @@ export async function runDependencyChecks(
         durationMs: Date.now() - started,
         details: res.message,
       });
+    } else if (res.result.exitCode !== 0 && res.result.stdout.trim() === '') {
+      checks.push({
+        id: 'deps.npm-audit',
+        name: 'npm audit',
+        status: 'error',
+        durationMs: res.result.durationMs,
+        details: formatToolErrorDetails('npm audit', res.result),
+      });
     } else {
       try {
-        const npmFindings =
-          res.result.stdout.trim() === '' ? [] : parseNpmAuditJson(res.result.stdout);
-        findings.push(...npmFindings);
-        checks.push({
-          id: 'deps.npm-audit',
-          name: 'npm audit',
-          status: checkStatusForFindings(npmFindings, failOn),
-          durationMs: res.result.durationMs,
-          details:
-            npmFindings.length === 0
-              ? 'No npm vulnerabilities reported.'
-              : `${npmFindings.length} npm vulnerability finding(s) reported.`,
-        });
+        const parsedNpm =
+          res.result.stdout.trim() === ''
+            ? { findings: [] }
+            : parseNpmAuditJson(res.result.stdout, res.result.exitCode);
+        if ('error' in parsedNpm) {
+          checks.push({
+            id: 'deps.npm-audit',
+            name: 'npm audit',
+            status: 'error',
+            durationMs: res.result.durationMs,
+            details: parsedNpm.error,
+          });
+        } else {
+          findings.push(...parsedNpm.findings);
+          checks.push({
+            id: 'deps.npm-audit',
+            name: 'npm audit',
+            status: checkStatusForFindings(parsedNpm.findings, failOn),
+            durationMs: res.result.durationMs,
+            details:
+              parsedNpm.findings.length === 0
+                ? 'No npm vulnerabilities reported.'
+                : `${parsedNpm.findings.length} npm vulnerability finding(s) reported.`,
+          });
+        }
       } catch {
         checks.push({
           id: 'deps.npm-audit',
           name: 'npm audit',
-          status: 'warn',
+          status: res.result.exitCode !== 0 ? 'error' : 'warn',
           durationMs: res.result.durationMs,
-          details: 'Could not parse npm audit JSON output.',
+          details:
+            res.result.exitCode !== 0
+              ? formatToolErrorDetails('npm audit', res.result)
+              : 'Could not parse npm audit JSON output.',
         });
       }
     }
@@ -475,6 +545,14 @@ export async function runDependencyChecks(
         durationMs: res.result.durationMs,
         details: 'cargo-audit subcommand is not installed; skipped.',
       });
+    } else if (res.result.exitCode !== 0 && res.result.stdout.trim() === '') {
+      checks.push({
+        id: 'deps.cargo-audit',
+        name: 'cargo audit',
+        status: 'error',
+        durationMs: res.result.durationMs,
+        details: formatToolErrorDetails('cargo audit', res.result),
+      });
     } else {
       try {
         const cargoFindings =
@@ -494,9 +572,12 @@ export async function runDependencyChecks(
         checks.push({
           id: 'deps.cargo-audit',
           name: 'cargo audit',
-          status: 'warn',
+          status: res.result.exitCode !== 0 ? 'error' : 'warn',
           durationMs: res.result.durationMs,
-          details: 'Could not parse cargo audit JSON output.',
+          details:
+            res.result.exitCode !== 0
+              ? formatToolErrorDetails('cargo audit', res.result)
+              : 'Could not parse cargo audit JSON output.',
         });
       }
     }
@@ -504,47 +585,74 @@ export async function runDependencyChecks(
 
   if (hasPythonManifest) {
     const started = Date.now();
-    const pipArgs = hasRequirements ? ['-f', 'json', '-r', 'requirements.txt'] : ['-f', 'json'];
-    const res = await runAuditTool(execRunner, 'pip-audit', pipArgs, targetDir, opts.timeoutMs);
-    if (res.status === 'missing') {
+    if (!hasRequirements) {
       checks.push({
         id: 'deps.pip-audit',
         name: 'pip-audit',
         status: 'skip',
         durationMs: Date.now() - started,
-        details: 'pip-audit is not available; skipped Python dependency audit.',
-      });
-    } else if (res.status === 'error') {
-      checks.push({
-        id: 'deps.pip-audit',
-        name: 'pip-audit',
-        status: 'error',
-        durationMs: Date.now() - started,
-        details: res.message,
+        details:
+          'No requirements.txt found; skipped pip-audit to avoid scanning the host Python environment.',
       });
     } else {
-      try {
-        const pipFindings =
-          res.result.stdout.trim() === '' ? [] : parsePipAuditJson(res.result.stdout);
-        findings.push(...pipFindings);
+      const res = await runAuditTool(
+        execRunner,
+        'pip-audit',
+        ['-f', 'json', '-r', 'requirements.txt'],
+        targetDir,
+        opts.timeoutMs,
+      );
+      if (res.status === 'missing') {
         checks.push({
           id: 'deps.pip-audit',
           name: 'pip-audit',
-          status: checkStatusForFindings(pipFindings, failOn),
-          durationMs: res.result.durationMs,
-          details:
-            pipFindings.length === 0
-              ? 'No Python vulnerabilities reported.'
-              : `${pipFindings.length} Python vulnerability finding(s) reported.`,
+          status: 'skip',
+          durationMs: Date.now() - started,
+          details: 'pip-audit is not available; skipped Python dependency audit.',
         });
-      } catch {
+      } else if (res.status === 'error') {
         checks.push({
           id: 'deps.pip-audit',
           name: 'pip-audit',
-          status: 'warn',
-          durationMs: res.result.durationMs,
-          details: 'Could not parse pip-audit JSON output.',
+          status: 'error',
+          durationMs: Date.now() - started,
+          details: res.message,
         });
+      } else if (res.result.exitCode !== 0 && res.result.stdout.trim() === '') {
+        checks.push({
+          id: 'deps.pip-audit',
+          name: 'pip-audit',
+          status: 'error',
+          durationMs: res.result.durationMs,
+          details: formatToolErrorDetails('pip-audit', res.result),
+        });
+      } else {
+        try {
+          const pipFindings =
+            res.result.stdout.trim() === '' ? [] : parsePipAuditJson(res.result.stdout);
+          findings.push(...pipFindings);
+          checks.push({
+            id: 'deps.pip-audit',
+            name: 'pip-audit',
+            status: checkStatusForFindings(pipFindings, failOn),
+            durationMs: res.result.durationMs,
+            details:
+              pipFindings.length === 0
+                ? 'No Python vulnerabilities reported.'
+                : `${pipFindings.length} Python vulnerability finding(s) reported.`,
+          });
+        } catch {
+          checks.push({
+            id: 'deps.pip-audit',
+            name: 'pip-audit',
+            status: res.result.exitCode !== 0 ? 'error' : 'warn',
+            durationMs: res.result.durationMs,
+            details:
+              res.result.exitCode !== 0
+                ? formatToolErrorDetails('pip-audit', res.result)
+                : 'Could not parse pip-audit JSON output.',
+          });
+        }
       }
     }
   }
