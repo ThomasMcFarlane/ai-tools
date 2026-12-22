@@ -1,6 +1,6 @@
 {
   "name": "@ai-tools/agent-kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shared memory, browser and HTTP helpers for agents",
   "type": "module",
   "license": "MIT",
