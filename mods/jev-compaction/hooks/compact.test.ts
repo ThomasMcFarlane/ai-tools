@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import { abridgeText, applyDecisions, callKey, collectTexts, compact, hash, noteHead, prescore, resolveOptions, resultKey, signalLines, textKey } from './compact'
 import { compressWords } from './squeeze'
-import { hasNote } from './state'
+import { STATE_CONTEXT, collectToolCalls, hasNote, hasSkillMarker, isSkillCall } from './state'
 import type { JevAsker, Message, Scores } from './types'
 
 const long = (n: number, ch = 'x') => ch.repeat(n)
@@ -980,4 +980,161 @@ describe('a row marked in the same pass is never folded', () => {
       expect(counts.narrationsMerged ?? 0).toBe(0)
       expect(counts.stubbed + counts.abridged).toBe(1)
     })
+})
+
+describe('loaded skill protection', () => {
+  const toolPair = (id: string, tool: string, input: Record<string, unknown>, resultText: string): Message[] => [
+    assistant('', { handle: `a-${id}`, toolUses: [{ tool_use_id: id, tool, input, text: resultText }] }),
+    user('', { handle: `u-${id}`, toolResults: [{ tool_use_id: id, text: resultText, isError: false }] }),
+  ]
+
+  test('Skill tool call and its paired tool_result are never dropped or truncated while ordinary Read calls still compact', async () => {
+    const skillBody = long(2000, 's')
+    const normalBody = long(2000, 'n')
+    const messages = [
+      user('start'),
+      ...toolPair('sk', 'Skill', { skill: 'momento-openui' }, skillBody),
+      ...toolPair('rd', 'Read', { file_path: '/src/app.ts' }, normalBody),
+      ...tail(),
+    ]
+    const jev = fakeJev({}, 0)
+    const { messages: out, stats } = await compact(messages, jev.ask)
+    expect(jev.asked).toEqual(['call_t2', 'result_t2'])
+    expect(stats.callsDropped).toBe(1)
+    expect(pairsIntact(out)).toBe(true)
+    expect(out.find((m) => m.handle === 'a-sk')).toBe(messages[1])
+    expect(out.find((m) => m.handle === 'u-sk')).toBe(messages[2])
+    expect(out.flatMap((m) => m.toolResults ?? []).find((r) => r.tool_use_id === 'sk')?.text).toBe(skillBody)
+    expect(out.flatMap((m) => m.toolUses).some((t) => t.tool_use_id === 'rd')).toBe(false)
+  })
+
+  test('parallel Skill and ordinary Read in the same turn protect only the Skill pair', async () => {
+    const skillBody = long(2000, 's')
+    const normalBody = long(2000, 'n')
+    const messages = [
+      user('start'),
+      assistant('', {
+        handle: 'a-mix',
+        toolUses: [
+          { tool_use_id: 'sk', tool: 'Skill', input: { skill: 'inbox' }, text: skillBody },
+          { tool_use_id: 'rd', tool: 'Read', input: { file_path: '/src/plain.ts' }, text: normalBody },
+        ],
+      }),
+      user('', {
+        handle: 'u-mix',
+        toolResults: [
+          { tool_use_id: 'sk', text: skillBody, isError: false },
+          { tool_use_id: 'rd', text: normalBody, isError: false },
+        ],
+      }),
+      ...tail(),
+    ]
+    const jev = fakeJev({}, 0)
+    const { messages: out } = await compact(messages, jev.ask)
+    expect(jev.asked).toEqual(['call_t2', 'result_t2'])
+    expect(pairsIntact(out)).toBe(true)
+    expect(out.flatMap((m) => m.toolUses).map((t) => t.tool_use_id)).toEqual(['sk'])
+    expect(out.flatMap((m) => m.toolResults ?? []).map((r) => r.tool_use_id)).toEqual(['sk'])
+    expect(out.flatMap((m) => m.toolResults ?? [])[0]?.text).toBe(skillBody)
+  })
+
+  test('Read and file-read calls targeting SKILL.md are protected while non-skill reads remain compactable', async () => {
+    expect(isSkillCall('Read', { file_path: '/home/u/.claude/skills/inbox/SKILL.md' })).toBe(true)
+    expect(isSkillCall('Read', { file_path: 'C:\\skills\\inbox\\SKILL.md' })).toBe(true)
+    expect(isSkillCall('Read', { file_path: 'SKILL.md' })).toBe(true)
+    expect(isSkillCall('read_file', { Path: '/skills/a/SKILL.md' })).toBe(true)
+    expect(isSkillCall('ReadFile', { path: 'skills/a/SKILL.md' })).toBe(true)
+    expect(isSkillCall('view_file', { filePath: '/skills/a/SKILL.md' })).toBe(true)
+    expect(isSkillCall('Read', { file_path: '/src/index.ts' })).toBe(false)
+    expect(isSkillCall('Read', { file_path: '/docs/NOT_SKILL.md' })).toBe(false)
+    expect(isSkillCall('Read', { file_path: '/skills/SKILL.md.bak' })).toBe(false)
+    expect(isSkillCall('Bash', { command: 'cat SKILL.md' })).toBe(false)
+
+    const body = long(2000, 'k')
+    const messages = [
+      user('start'),
+      ...toolPair('unix', 'Read', { file_path: '/skills/inbox/SKILL.md' }, body),
+      ...toolPair('win', 'Read', { file_path: 'C:\\skills\\inbox\\SKILL.md' }, body),
+      ...toolPair('bare', 'read_file', { Path: 'SKILL.md' }, body),
+      ...toolPair('other', 'Read', { file_path: '/docs/NOT_SKILL.md' }, long(2000, 'o')),
+      ...tail(),
+    ]
+    const jev = fakeJev({}, 0)
+    const { messages: out } = await compact(messages, jev.ask)
+    expect(jev.asked).toEqual(['call_t4', 'result_t4'])
+    expect(pairsIntact(out)).toBe(true)
+    expect(out.flatMap((m) => m.toolUses).map((t) => t.tool_use_id)).toEqual(['unix', 'win', 'bare'])
+    expect(out.flatMap((m) => m.toolResults ?? []).every((r) => r.text === body)).toBe(true)
+  })
+
+  test('MCP-prefixed file-read calls targeting SKILL.md are protected while non-skill reads remain compactable', async () => {
+    expect(isSkillCall('mcp__files__read_file', { path: '/abs/skills/inbox/SKILL.md' })).toBe(true)
+    expect(isSkillCall('mcp__fs__read_text_file', { filepath: '/abs/skills/inbox/SKILL.md' })).toBe(true)
+    expect(isSkillCall('mcp__github__get_file_contents', { target_file: 'skills/inbox/SKILL.md' })).toBe(true)
+    expect(isSkillCall('mcp__files__read_file', { path: '/abs/README.md' })).toBe(false)
+
+    const skillBody = long(2000, 's')
+    const readmeBody = long(2000, 'r')
+    const messages = [
+      user('start'),
+      ...toolPair('mcp-skill', 'mcp__files__read_file', { path: '/abs/skills/inbox/SKILL.md' }, skillBody),
+      ...toolPair('mcp-readme', 'mcp__files__read_file', { path: '/abs/README.md' }, readmeBody),
+      ...tail(),
+    ]
+    const jev = fakeJev({}, 0)
+    const { messages: out } = await compact(messages, jev.ask)
+    expect(jev.asked).toEqual(['call_t2', 'result_t2'])
+    expect(pairsIntact(out)).toBe(true)
+    expect(out.flatMap((m) => m.toolUses).map((t) => t.tool_use_id)).toEqual(['mcp-skill'])
+    expect(out.flatMap((m) => m.toolResults ?? []).map((r) => r.tool_use_id)).toEqual(['mcp-skill'])
+    expect(out.flatMap((m) => m.toolResults ?? [])[0]?.text).toBe(skillBody)
+  })
+
+  test('messages with <pinned_skill or <reloaded_skill markers are protected from abridging, stubbing and word compression', async () => {
+    expect(hasSkillMarker('<pinned_skill name="inbox">rules</pinned_skill>')).toBe(true)
+    expect(hasSkillMarker('<reloaded_skill name="momento-openui">rules</reloaded_skill>')).toBe(true)
+    expect(hasSkillMarker('ordinary message')).toBe(false)
+
+    const pinnedUser = `<pinned_skill name="inbox">\n${long(2500, 'p')}\n</pinned_skill>`
+    const reloadedAssistant = `Great question! It is worth noting that <reloaded_skill name="momento-openui">\n${long(1500, 'r')}\n</reloaded_skill>`
+    const ordinaryUser = long(2500, 'u')
+    const ordinaryAssistant = long(1500, 'a')
+    const messages = [
+      user('start'),
+      user(pinnedUser, { handle: 'u-pin' }),
+      assistant(reloadedAssistant, { handle: 'a-rel' }),
+      user(ordinaryUser, { handle: 'u-ord' }),
+      assistant(ordinaryAssistant, { handle: 'a-ord' }),
+      ...tail(),
+    ]
+    expect(collectTexts(messages, 6).map((t) => t.index)).toEqual([3, 4])
+    const jev = fakeJev({}, 0)
+    const { messages: out } = await compact(messages, jev.ask)
+    expect(jev.asked).toEqual(['text_m3', 'text_m4'])
+    expect(out[1]).toBe(messages[1])
+    expect(out[1]?.text).toBe(pinnedUser)
+    expect(out[2]).toBe(messages[2])
+    expect(out[2]?.text).toBe(reloadedAssistant)
+    expect(out[3]?.text).toContain('omitted by jev-compaction')
+    expect(out[4]?.text).toContain('earlier assistant message omitted by jev-compaction')
+  })
+
+  test('a tool_result carrying <pinned_skill or <reloaded_skill pins its paired tool call', () => {
+    const messages = [
+      user('start'),
+      ...toolPair('m1', 'Bash', { command: 'echo skill' }, '<reloaded_skill name="x">instructions</reloaded_skill>'),
+      ...toolPair('m2', 'Bash', { command: 'echo plain' }, 'plain output'),
+      ...tail(),
+    ]
+    const calls = collectToolCalls(messages, 6)
+    expect(calls.map((c) => ({ id: c.tool_use_id, pinned: c.pinned }))).toEqual([
+      { id: 'm1', pinned: true },
+      { id: 'm2', pinned: false },
+    ])
+  })
+
+  test('STATE_CONTEXT tells Jev that loaded skill instructions are load-bearing state', () => {
+    expect(STATE_CONTEXT.toLowerCase()).toContain('loaded skill instructions')
+    expect(STATE_CONTEXT.toLowerCase()).toContain('load-bearing state')
+  })
 })

@@ -1,6 +1,6 @@
 // Ported from fast-jev-compaction (MIT): batching, decisions and rebuilding, extended to message text.
 import { head as cutHead, tail as cutTail } from './unicode'
-import { collectToolCalls, estimateTokens, fitState, hasNote, isPinned } from './state'
+import { collectToolCalls, estimateTokens, fitState, hasNote, hasSkillMarker, isPinned } from './state'
 import { SIGNAL_LINES, SIGNAL_MAX_CHARS, SENTENCE_MIN_CHARS, compressWords, dropSegments, pickDrops, planSentences, sentenceQuestion, sentencesNote, signalLines } from './squeeze'
 import type { SentencePlan } from './squeeze'
 import type {
@@ -102,7 +102,7 @@ const prepared = (text: string, options: Pick<Options, 'textCompression'>, role:
 export function collectTexts(messages: readonly Message[], preserve: number, protect?: Protect): TextCandidate[] {
   const out: TextCandidate[] = []
   messages.forEach((m, index) => {
-    if (isPinned(index, messages.length, preserve) || protect?.indexes.has(index) || (m.role === 'user' && protect?.noUserText) || hasNote(m.text)) return
+    if (isPinned(index, messages.length, preserve) || protect?.indexes.has(index) || (m.role === 'user' && protect?.noUserText) || hasNote(m.text) || hasSkillMarker(m.text)) return
     if (m.text.length > (m.role === 'assistant' ? ASSISTANT_TEXT_MIN : USER_TEXT_MIN)) out.push({ index, role: m.role, chars: m.text.length })
   })
   return out
@@ -662,7 +662,10 @@ export async function compact(
     if (drop.size > 0 && textActions.get(index) !== 'stub') drops.set(index, { count: plan.segments.length, drop })
   }
   const skip = (index: number, role: 'user' | 'assistant') =>
-    isPinned(index, messages.length, opts.preserveRecentMessages) || run.protect?.indexes.has(index) === true || (role === 'user' && run.protect?.noUserText === true)
+    isPinned(index, messages.length, opts.preserveRecentMessages) ||
+    run.protect?.indexes.has(index) === true ||
+    (role === 'user' && run.protect?.noUserText === true) ||
+    hasSkillMarker(messages[index]?.text ?? '')
   const counts: ApplyCounts = { truncated: 0, dropped: 0, abridged: 0, stubbed: 0, sentences: 0, wordChars: 0 }
   const out = applyDecisions(messages, tools, textActions, opts.truncateHeadChars, counts, { words: opts.textCompression, skip, drops, ...(opts.mergeShortNarration ? { narration: { maxChars: opts.narrationMaxChars } } : {}) })
   const candidates = calls.filter((c) => !c.pinned).length
