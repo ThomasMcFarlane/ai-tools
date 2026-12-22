@@ -31,7 +31,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@ai-tools/agent-kit": "^0.1.0",
+    "@ai-tools/agent-kit": "^0.2.0",
     "commander": "^12.1.0",
     "linkedom": "^0.18.5",
     "zod": "^3.23.8",
