@@ -1,6 +1,6 @@
 // Compression of a row as it enters the transcript (`session.append`): the stored form is the only one the model
 // ever reads, so the rewrite costs no prompt-cache miss. Every step fails open to the text it was given.
-import { hasNote } from './state'
+import { hasNote, hasSkillMarker } from './state'
 import { SENTENCE_MIN_CHARS, chunkQuestion, chunkText, compressWords, dropSegments, joinChunks, pickDrops, planSentences, sentenceQuestion, sentencesNote } from './squeeze'
 
 /** One Jev request about the text being written (`current`): the probability per question name. */
@@ -123,6 +123,7 @@ export async function rewriteRow(row: EntryRow, judge: Judge | undefined, option
   } else return undefined
   let saved = 0
   const text = async (t: string) => {
+    if (hasSkillMarker(t)) return t
     const out = await change(t)
     if (out.length < t.length && out.trim() !== '') {
       saved += t.length - out.length

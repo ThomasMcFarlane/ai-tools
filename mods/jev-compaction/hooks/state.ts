@@ -8,7 +8,23 @@ const NOTE =
 export const hasNote = (text: string) => NOTE.test(text)
 
 export const STATE_CONTEXT =
-  'A coding assistant conversation is being compacted to free context. `history` is the conversation so far, oldest first (an entry like `[N messages left out]` stands for messages not shown); tool outputs are replaced by a short `result` note and long texts may be abridged. Each question asks whether one tool call, the full output of that call, the full text of one message (named by its history index `i`), or one sentence of an assistant message still needs to stay in the history verbatim. Whatever is not kept is deleted or shortened permanently, but the assistant can always re-run a tool or re-read a file.'
+  'A coding assistant conversation is being compacted to free context. `history` is the conversation so far, oldest first (an entry like `[N messages left out]` stands for messages not shown); tool outputs are replaced by a short `result` note and long texts may be abridged. Each question asks whether one tool call, the full output of that call, the full text of one message (named by its history index `i`), or one sentence of an assistant message still needs to stay in the history verbatim. Loaded skill instructions are load-bearing state and must be kept verbatim. Whatever is not kept is deleted or shortened permanently, but the assistant can always re-run a tool or re-read a file.'
+
+const FILE_READ_TOOLS = new Set(['Read', 'read_file', 'ReadFile', 'view_file'])
+const SKILL_PATH_KEYS = ['file_path', 'path', 'filePath', 'Path'] as const
+const SKILL_PATH = /(?:^|[\\/])SKILL\.md$/
+const SKILL_MARKER = /<(?:pinned_skill|reloaded_skill)/
+
+export const hasSkillMarker = (text: string): boolean => SKILL_MARKER.test(text)
+
+export function isSkillCall(tool: string, input: Record<string, unknown>): boolean {
+  if (tool === 'Skill') return true
+  if (!FILE_READ_TOOLS.has(tool)) return false
+  return SKILL_PATH_KEYS.some((key) => {
+    const value = input[key]
+    return typeof value === 'string' && SKILL_PATH.test(value.trim())
+  })
+}
 
 type HistoryToolCall = { id: string; tool: string; input: string; result: string }
 type HistoryEntry = {
@@ -66,14 +82,15 @@ export function isPinned(index: number, total: number, preserveRecentMessages: n
 /**
  * Pairs every tool_use with its tool_result by `tool_use_id`; calls without a result are no
  * candidates. A call is pinned (never judged, never touched) when it sits in the first or newest
- * messages, in a message holding non-text content, or already carries a jev-compaction marker.
+ * messages, in a message holding non-text content, loads a skill, carries a skill marker, or
+ * already carries a jev-compaction marker.
  */
 export function collectToolCalls(messages: readonly Message[], preserve: number, protect?: Protect): ToolCall[] {
-  const results = new Map<string, { index: number; chars: number; isError: boolean; marked: boolean }>()
+  const results = new Map<string, { index: number; chars: number; isError: boolean; marked: boolean; skill: boolean }>()
   const guarded = new Set<number>(protect?.indexes)
   messages.forEach((message, index) => {
     for (const r of message.toolResults ?? []) {
-      results.set(r.tool_use_id, { index, chars: r.text.length, isError: r.isError, marked: hasNote(r.text) })
+      results.set(r.tool_use_id, { index, chars: r.text.length, isError: r.isError, marked: hasNote(r.text), skill: hasSkillMarker(r.text) })
       if (protect?.ids.has(r.tool_use_id)) guarded.add(index)
     }
   })
@@ -96,7 +113,9 @@ export function collectToolCalls(messages: readonly Message[], preserve: number,
           isPinned(found.index, messages.length, preserve) ||
           guarded.has(callIndex) ||
           guarded.has(found.index) ||
-          found.marked,
+          found.marked ||
+          found.skill ||
+          isSkillCall(tool.tool, tool.input),
       })
     }
   })
