@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { createExecRunner, type ExecRunner } from '@ai-tools/agent-kit';
 import { z } from 'zod';
 import { CicdError } from './types.js';
@@ -77,8 +77,68 @@ export function normalizeRepoPath(filePath: string): string {
   return posix.normalize(cleaned);
 }
 
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function matchSegment(text: string, pattern: string): boolean {
+  let ti = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (ti < text.length) {
+    if (pi < pattern.length && pattern[pi] === text[ti]) {
+      ti += 1;
+      pi += 1;
+    } else if (pi < pattern.length && pattern[pi] === '*') {
+      starIdx = pi;
+      matchIdx = ti;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      ti = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < pattern.length && pattern[pi] === '*') {
+    pi += 1;
+  }
+  return pi === pattern.length;
+}
+
+function matchSegments(
+  fileSegments: readonly string[],
+  patternSegments: readonly string[],
+): boolean {
+  let fi = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (fi < fileSegments.length) {
+    if (pi < patternSegments.length && patternSegments[pi] === '**') {
+      starIdx = pi;
+      matchIdx = fi;
+      pi += 1;
+    } else if (
+      pi < patternSegments.length &&
+      matchSegment(fileSegments[fi] ?? '', patternSegments[pi] ?? '')
+    ) {
+      fi += 1;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      fi = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < patternSegments.length && patternSegments[pi] === '**') {
+    pi += 1;
+  }
+  return pi === patternSegments.length;
 }
 
 export function matchPattern(filePath: string, pattern: string): boolean {
@@ -90,11 +150,7 @@ export function matchPattern(filePath: string, pattern: string): boolean {
   if (!normPattern.includes('*')) {
     return normFile === normPattern || normFile.startsWith(`${normPattern}/`);
   }
-  const regexStr = normPattern
-    .split('**')
-    .map((segment) => segment.split('*').map(escapeRegex).join('[^/]*'))
-    .join('.*');
-  return new RegExp(`^${regexStr}$`).test(normFile);
+  return matchSegments(normFile.split('/'), normPattern.split('/'));
 }
 
 function readPackageName(dirPath: string, fallback: string): string {
@@ -112,9 +168,14 @@ function readPackageName(dirPath: string, fallback: string): string {
   }
 }
 
+function isWithinRepo(repoRoot: string, absDir: string): boolean {
+  const rel = relative(repoRoot, absDir);
+  return !rel.startsWith('..') && !isAbsolute(rel);
+}
+
 function walkWorkspaceDirs(rootDir: string, relPrefix: string, results: string[]): void {
-  const absDir = join(rootDir, relPrefix);
-  if (!existsSync(absDir) || !statSync(absDir).isDirectory()) {
+  const absDir = resolve(rootDir, relPrefix);
+  if (!isWithinRepo(rootDir, absDir) || !existsSync(absDir) || !statSync(absDir).isDirectory()) {
     return;
   }
   if (existsSync(join(absDir, 'package.json'))) {
@@ -132,17 +193,34 @@ function walkWorkspaceDirs(rootDir: string, relPrefix: string, results: string[]
 }
 
 function expandWorkspacePattern(repoPath: string, pattern: string): string[] {
-  const clean = normalizeRepoPath(pattern);
+  const trimmed = pattern.trim().replace(/\\/g, '/');
+  if (trimmed === '' || trimmed.startsWith('/')) {
+    return [];
+  }
+  const clean = normalizeRepoPath(trimmed);
+  if (clean === '' || clean === '.' || clean.startsWith('..') || clean.startsWith('/')) {
+    return [];
+  }
+  const repoRoot = resolve(repoPath);
+
   if (clean.endsWith('/**')) {
     const prefix = clean.slice(0, -3);
+    const absDir = resolve(repoRoot, prefix);
+    if (!isWithinRepo(repoRoot, absDir)) {
+      return [];
+    }
     const found: string[] = [];
-    walkWorkspaceDirs(repoPath, prefix, found);
+    walkWorkspaceDirs(repoRoot, prefix, found);
     return found;
   }
   if (clean.endsWith('/*')) {
     const prefix = clean.slice(0, -2);
-    const parentDir = join(repoPath, prefix);
-    if (!existsSync(parentDir) || !statSync(parentDir).isDirectory()) {
+    const parentDir = resolve(repoRoot, prefix);
+    if (
+      !isWithinRepo(repoRoot, parentDir) ||
+      !existsSync(parentDir) ||
+      !statSync(parentDir).isDirectory()
+    ) {
       return [];
     }
     const found: string[] = [];
@@ -153,13 +231,16 @@ function expandWorkspacePattern(repoPath: string, pattern: string): string[] {
         continue;
       }
       const rel = prefix === '' ? entry.name : `${prefix}/${entry.name}`;
-      if (existsSync(join(repoPath, rel, 'package.json'))) {
+      if (existsSync(join(repoRoot, rel, 'package.json'))) {
         found.push(rel);
       }
     }
     return found;
   }
-  const absDir = join(repoPath, clean);
+  const absDir = resolve(repoRoot, clean);
+  if (!isWithinRepo(repoRoot, absDir)) {
+    return [];
+  }
   if (
     existsSync(absDir) &&
     statSync(absDir).isDirectory() &&
@@ -200,15 +281,27 @@ export function discoverTargets(repoPath: string, rules?: SelectRules): Discover
       );
     }
 
+    const includedDirs: string[] = [];
+    const excludedPatterns: string[] = [];
+
     for (const pattern of workspacePatterns) {
       if (pattern.startsWith('!')) {
+        const negated = pattern.slice(1).trim();
+        if (negated !== '') {
+          excludedPatterns.push(negated);
+        }
         continue;
       }
-      for (const relDir of expandWorkspacePattern(repoPath, pattern)) {
-        const name = readPackageName(join(repoPath, relDir), relDir);
-        if (!byName.has(name)) {
-          byName.set(name, { name, paths: [relDir], source: 'workspace' });
-        }
+      includedDirs.push(...expandWorkspacePattern(repoPath, pattern));
+    }
+
+    for (const relDir of includedDirs) {
+      if (excludedPatterns.some((pattern) => matchPattern(relDir, pattern))) {
+        continue;
+      }
+      const name = readPackageName(join(repoPath, relDir), relDir);
+      if (!byName.has(name)) {
+        byName.set(name, { name, paths: [relDir], source: 'workspace' });
       }
     }
   }
@@ -245,6 +338,12 @@ function loadRepoRules(repoPath: string, explicitRules?: SelectRules): SelectRul
   }
 }
 
+function validateGitRef(label: 'base' | 'head', value: string): void {
+  if (value === '' || value.startsWith('-') || /[\s\0]/.test(value)) {
+    throw new CicdError(`invalid git ${label} ref: ${JSON.stringify(value)}`, 2);
+  }
+}
+
 export async function selectTargets(
   repoPath: string,
   options: SelectOptions = {},
@@ -271,18 +370,27 @@ export async function selectTargets(
     ].sort();
   } else {
     source = 'git-diff';
+    validateGitRef('base', base);
+    validateGitRef('head', head);
     const execRunner = options.execRunner ?? createExecRunner();
     const diffRange = `${base}...${head}`;
-    const result = await execRunner.run('git', ['diff', '--name-only', diffRange], {
-      cwd: repoPath,
-      redact: true,
-    });
+    const result = await execRunner.run(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--name-only', '--end-of-options', diffRange, '--'],
+      {
+        cwd: repoPath,
+        redact: true,
+      },
+    );
     if (result.timedOut) {
       throw new CicdError(`git diff timed out for range '${diffRange}'`, 2);
     }
     if (result.exitCode !== 0) {
       const detail = result.stderr.trim() || `exit code ${String(result.exitCode)}`;
       throw new CicdError(`git diff failed for range '${diffRange}': ${detail}`, 2);
+    }
+    if (result.stdoutTruncated) {
+      throw new CicdError(`git diff output was truncated for range '${diffRange}'`, 2);
     }
     changedFiles = [
       ...new Set(

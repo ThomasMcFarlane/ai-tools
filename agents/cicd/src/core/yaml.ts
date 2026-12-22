@@ -34,10 +34,11 @@ export function listWorkflowFiles(repoPath: string): string[] {
   if (!stat.isDirectory()) {
     return [];
   }
-  return readdirSync(workflowsDir)
-    .filter((entry) => /\.(ya?ml)$/i.test(entry))
+  return readdirSync(workflowsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.(ya?ml)$/i.test(entry.name))
+    .map((entry) => entry.name)
     .sort()
-    .map((entry) => join(workflowsDir, entry));
+    .map((name) => join(workflowsDir, name));
 }
 
 export function parseWorkflowFile(repoPath: string, filePath: string): ParsedWorkflow {

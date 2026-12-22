@@ -305,4 +305,57 @@ jobs:
     expect(missingRes.envelope.status).toBe('error');
     expect(() => EvidenceEnvelopeSchema.parse(missingRes.envelope)).not.toThrow();
   });
+
+  it('flags untagged docker:// actions including registries with host ports', () => {
+    const repo = createFixtureRepo({
+      '.github/workflows/docker.yml': `name: Docker
+on: [push]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker://alpine
+      - uses: docker://ghcr.io:5000/org/app
+      - uses: docker://ghcr.io:5000/org/app:latest
+      - uses: docker://ghcr.io:5000/org/app:1.2.3
+`,
+    });
+
+    const result = runLint(repo, {}, { now: FIXED_NOW });
+    expect(result.exitCode).toBe(1);
+    const unpinned = result.envelope.findings.filter((f) => f.ruleId === 'cicd/unpinned-action');
+    expect(unpinned).toHaveLength(3);
+    expect(unpinned.map((f) => f.snippet)).toEqual([
+      'uses: docker://alpine',
+      'uses: docker://ghcr.io:5000/org/app',
+      'uses: docker://ghcr.io:5000/org/app:latest',
+    ]);
+  });
+
+  it('treats null permissions as missing and preserves bracketed untrusted expressions', () => {
+    const repo = createFixtureRepo({
+      '.github/workflows/edge.yml': `name: Edge
+on: [push]
+permissions:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "\${{ github.event.commits[0] }}"
+`,
+    });
+    mkdirSync(join(repo, '.github', 'workflows', 'subdir.yml'), { recursive: true });
+
+    const result = runLint(repo, {}, { now: FIXED_NOW });
+    expect(result.exitCode).toBe(1);
+    expect(result.envelope.findings.some((f) => f.ruleId === 'cicd/missing-permissions')).toBe(
+      true,
+    );
+    const interp = result.envelope.findings.find(
+      (f) => f.ruleId === 'cicd/untrusted-interpolation',
+    );
+    expect(interp?.message).toContain("'github.event.commits[0]'");
+  });
 });

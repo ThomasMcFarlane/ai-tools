@@ -59,6 +59,44 @@ function normalizeStringList(value: unknown): string[] {
   return [];
 }
 
+const MAX_EXPANDED_MATRIX = 10_000;
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (typeof a !== typeof b || a === null || b === null) {
+    return false;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, idx) => valuesEqual(item, b[idx]));
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    return (
+      keysA.length === keysB.length && keysA.every((key) => key in b && valuesEqual(a[key], b[key]))
+    );
+  }
+  return false;
+}
+
+function expandAxisCombinations(
+  axes: ReadonlyArray<[string, unknown[]]>,
+): Array<Record<string, unknown>> {
+  let combos: Array<Record<string, unknown>> = [{}];
+  for (const [key, values] of axes) {
+    const next: Array<Record<string, unknown>> = [];
+    for (const combo of combos) {
+      for (const value of values) {
+        next.push({ ...combo, [key]: value });
+      }
+    }
+    combos = next;
+  }
+  return combos;
+}
+
 export function computeMatrixSize(strategy: unknown): number {
   if (!isRecord(strategy) || !isRecord(strategy.matrix)) {
     return 1;
@@ -74,39 +112,65 @@ export function computeMatrixSize(strategy: unknown): number {
     }
   }
 
+  const excludeRecords = (Array.isArray(matrix.exclude) ? matrix.exclude : []).filter(isRecord);
+  const includeRecords = (Array.isArray(matrix.include) ? matrix.include : []).filter(isRecord);
+
   let baseCount = 0;
   if (axes.length > 0) {
     baseCount = axes.reduce((acc, [, values]) => acc * values.length, 1);
   }
 
-  const excludeList = Array.isArray(matrix.exclude) ? matrix.exclude : [];
-  if (baseCount > 0 && excludeList.length > 0) {
-    baseCount = Math.max(0, baseCount - excludeList.length);
+  if (axes.length === 0) {
+    const total = includeRecords.length;
+    return total > 0 ? total : 1;
   }
 
-  const includeList = Array.isArray(matrix.include) ? matrix.include : [];
-  let addedByInclude = 0;
-  if (axes.length === 0) {
-    addedByInclude = includeList.length;
-  } else {
-    for (const item of includeList) {
-      if (!isRecord(item)) {
-        continue;
-      }
-      const matchesExistingAxes = axes.every(([axisKey, axisValues]) => {
-        if (!(axisKey in item)) {
-          return true;
-        }
-        return axisValues.some((v) => JSON.stringify(v) === JSON.stringify(item[axisKey]));
-      });
-      if (!matchesExistingAxes) {
+  if (baseCount <= MAX_EXPANDED_MATRIX) {
+    const axisKeys = new Set(axes.map(([key]) => key));
+    const combinations = baseCount > 0 ? expandAxisCombinations(axes) : [];
+    const surviving = combinations.filter(
+      (combo) =>
+        !excludeRecords.some((excl) => {
+          const entries = Object.entries(excl);
+          return (
+            entries.length > 0 && entries.every(([k, v]) => k in combo && valuesEqual(combo[k], v))
+          );
+        }),
+    );
+
+    let addedByInclude = 0;
+    for (const item of includeRecords) {
+      const sharedAxisEntries = Object.entries(item).filter(([key]) => axisKeys.has(key));
+      const matchesSurviving = surviving.some((combo) =>
+        sharedAxisEntries.every(([k, v]) => valuesEqual(combo[k], v)),
+      );
+      if (!matchesSurviving) {
         addedByInclude += 1;
       }
     }
+
+    return surviving.length + addedByInclude;
   }
 
-  const total = baseCount + addedByInclude;
-  return total > 0 ? total : axes.length === 0 && includeList.length === 0 ? 1 : 0;
+  let remaining = baseCount;
+  if (remaining > 0 && excludeRecords.length > 0) {
+    remaining = Math.max(0, remaining - excludeRecords.length);
+  }
+
+  let addedByInclude = 0;
+  for (const item of includeRecords) {
+    const matchesExistingAxes = axes.every(([axisKey, axisValues]) => {
+      if (!(axisKey in item)) {
+        return true;
+      }
+      return axisValues.some((v) => valuesEqual(v, item[axisKey]));
+    });
+    if (!matchesExistingAxes) {
+      addedByInclude += 1;
+    }
+  }
+
+  return remaining + addedByInclude;
 }
 
 export function summarizeRepository(repoPath: string): RepoWorkflowSummary {

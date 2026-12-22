@@ -96,4 +96,35 @@ jobs:
     expect(result.envelope.status).toBe('error');
     expect(() => EvidenceEnvelopeSchema.parse(result.envelope)).not.toThrow();
   });
+
+  it('evaluates partial matrix excludes and post-exclude re-includes accurately', () => {
+    const repo = createFixtureRepo({
+      '.github/workflows/matrix.yml': `name: Matrix
+on: [push]
+jobs:
+  test:
+    runs-on: \${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [20, 22, 24]
+        exclude:
+          - os: macos-latest
+        include:
+          - os: macos-latest
+            node: 22
+          - os: ubuntu-latest
+            node: 20
+            experimental: true
+    steps:
+      - run: npm test
+`,
+    });
+
+    const result = runSummary(repo, { now: FIXED_NOW });
+    expect(result.exitCode).toBe(0);
+    // 2*3 = 6 base, exclude all 3 macos-latest -> 3, re-include (macos-latest, 22) -> 4,
+    // augmenting existing (ubuntu-latest, 20) adds 0 -> total 4
+    expect(result.data?.totalMatrixJobs).toBe(4);
+  });
 });

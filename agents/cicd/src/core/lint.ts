@@ -43,7 +43,8 @@ const MUTABLE_REFS = new Set([
 ]);
 
 const EXPRESSION_PATTERN = /\$\{\{([\s\S]*?)\}\}/g;
-const UNTRUSTED_EVENT_PATTERN = /\b(?:github\.event\.[A-Za-z0-9_.[\]-]+|github\.head_ref)\b/;
+const UNTRUSTED_EVENT_PATTERN =
+  /\b(?:github\.event\.[A-Za-z0-9_]+(?:(?:\.[A-Za-z0-9_-]+)|\[[^\]]+\])*|github\.head_ref\b)/;
 const PATH_FILTER_ACTION_PATTERN =
   /(?:^|\/)(?:dorny\/paths-filter|tj-actions\/changed-files|paths-filter)(?:@|$)/i;
 const FILTER_OUTPUT_REF_PATTERN = /\bneeds\.[A-Za-z0-9_-]+\.outputs\./;
@@ -91,7 +92,16 @@ function isPinnedAction(
       }
       return { ok: false, reason: 'Docker action must be pinned to a sha256 digest' };
     }
-    if (/:latest$/i.test(trimmed) || (!trimmed.includes(':') && !trimmed.includes('@'))) {
+    const imageRef = trimmed.slice('docker://'.length);
+    const lastSlash = imageRef.lastIndexOf('/');
+    const finalSegment = lastSlash === -1 ? imageRef : imageRef.slice(lastSlash + 1);
+    if (
+      finalSegment === '' ||
+      /:latest$/i.test(finalSegment) ||
+      finalSegment.endsWith(':') ||
+      finalSegment.endsWith('@') ||
+      (!finalSegment.includes(':') && !finalSegment.includes('@'))
+    ) {
       return { ok: false, reason: 'Docker action uses a mutable or missing tag' };
     }
     return { ok: true };
@@ -187,10 +197,13 @@ function checkWorkflow(
       location: { path: workflow.relativePath, ...(line !== undefined ? { line } : {}) },
       remediation: 'Grant only the minimal read/write scopes needed (for example, contents: read).',
     });
-  } else if (topPermissions === undefined) {
+  } else if (topPermissions === undefined || topPermissions === null) {
     const allJobsDefinePermissions =
       jobEntries.length > 0 &&
-      jobEntries.every(([, jobVal]) => isRecord(jobVal) && jobVal.permissions !== undefined);
+      jobEntries.every(
+        ([, jobVal]) =>
+          isRecord(jobVal) && jobVal.permissions !== undefined && jobVal.permissions !== null,
+      );
     if (!allJobsDefinePermissions) {
       findings.push({
         id: nextId('perm'),

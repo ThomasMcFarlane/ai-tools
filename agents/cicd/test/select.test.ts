@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { EvidenceEnvelopeSchema, type ExecResult, type ExecRunner } from '@ai-tools/agent-kit';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runSelect } from '../src/core/runner.js';
+import { discoverTargets, matchPattern } from '../src/core/select.js';
 
 const tempDirs: string[] = [];
 
@@ -129,7 +130,15 @@ describe('diff-based workspace selector', () => {
 
     expect(runner.run).toHaveBeenCalledWith(
       'git',
-      ['diff', '--name-only', 'main...HEAD'],
+      [
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        '--name-only',
+        '--end-of-options',
+        'main...HEAD',
+        '--',
+      ],
       expect.objectContaining({ cwd: repo, redact: true }),
     );
     expect(result.exitCode).toBe(0);
@@ -156,5 +165,97 @@ describe('diff-based workspace selector', () => {
     const timedOut = await runSelect(repo, {}, { now: FIXED_NOW, execRunner: timeoutRunner });
     expect(timedOut.exitCode).toBe(2);
     expect(timedOut.envelope.status).toBe('error');
+
+    const truncatedRunner = mockExecRunner({
+      stdout: 'packages/core/src/index.ts\n',
+      stdoutTruncated: true,
+    });
+    const truncated = await runSelect(repo, {}, { now: FIXED_NOW, execRunner: truncatedRunner });
+    expect(truncated.exitCode).toBe(2);
+    expect(truncated.envelope.status).toBe('error');
+  });
+
+  it('rejects git ref option injection attempts before invoking git', async () => {
+    const repo = createWorkspaceRepo();
+    const cases: Array<{ base?: string; head?: string }> = [
+      { base: '--output=/tmp/pwn', head: 'HEAD' },
+      { base: 'main', head: '-p' },
+      { base: '', head: 'HEAD' },
+      { base: 'main', head: '' },
+      { base: 'main --stat', head: 'HEAD' },
+      { base: 'main', head: 'HEAD\0extra' },
+    ];
+
+    for (const opts of cases) {
+      const runner = mockExecRunner({ stdout: '' });
+      const result = await runSelect(repo, opts, { now: FIXED_NOW, execRunner: runner });
+      expect(result.exitCode).toBe(2);
+      expect(result.envelope.status).toBe('error');
+      expect(runner.run).not.toHaveBeenCalled();
+    }
+  });
+
+  it('ignores workspace patterns that traverse outside the repository or start with /', () => {
+    const parent = mkdtempSync(join(tmpdir(), 'cicd-traversal-'));
+    tempDirs.push(parent);
+    const outsidePkgDir = join(parent, 'outside', 'secret');
+    mkdirSync(outsidePkgDir, { recursive: true });
+    writeFileSync(
+      join(outsidePkgDir, 'package.json'),
+      JSON.stringify({ name: '@outside/secret' }),
+      'utf8',
+    );
+
+    const repo = join(parent, 'repo');
+    mkdirSync(join(repo, 'packages', 'core'), { recursive: true });
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({
+        name: 'repo',
+        private: true,
+        workspaces: [
+          'packages/*',
+          '../outside/*',
+          '../outside/secret',
+          'packages/../../outside/*',
+          outsidePkgDir,
+          '/etc/*',
+        ],
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(repo, 'packages', 'core', 'package.json'),
+      JSON.stringify({ name: '@example/core' }),
+      'utf8',
+    );
+
+    const targets = discoverTargets(repo);
+    expect(targets.map((t) => t.name)).toEqual(['@example/core']);
+  });
+
+  it('excludes directories matched by negated workspace patterns', () => {
+    const repo = createWorkspaceRepo({
+      'package.json': JSON.stringify({
+        name: 'example-monorepo',
+        private: true,
+        workspaces: ['packages/*', '!packages/ignored'],
+      }),
+      'packages/ignored/package.json': JSON.stringify({ name: '@example/ignored' }),
+    });
+
+    const targets = discoverTargets(repo);
+    expect(targets.map((t) => t.name)).toEqual(['@example/core', '@example/ui']);
+  });
+
+  it('supports /**/ zero-segment matching and avoids ReDoS on adversarial patterns', () => {
+    expect(matchPattern('packages/index.ts', 'packages/**/index.ts')).toBe(true);
+    expect(matchPattern('packages/a/b/index.ts', 'packages/**/index.ts')).toBe(true);
+    expect(matchPattern('packages/other.ts', 'packages/**/index.ts')).toBe(false);
+
+    const adversarialPattern = `${'a*'.repeat(30)}b`;
+    const start = Date.now();
+    expect(matchPattern('a'.repeat(50), adversarialPattern)).toBe(false);
+    expect(Date.now() - start).toBeLessThan(100);
   });
 });
