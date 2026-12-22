@@ -10,16 +10,22 @@ export const hasNote = (text: string) => NOTE.test(text)
 export const STATE_CONTEXT =
   'A coding assistant conversation is being compacted to free context. `history` is the conversation so far, oldest first (an entry like `[N messages left out]` stands for messages not shown); tool outputs are replaced by a short `result` note and long texts may be abridged. Each question asks whether one tool call, the full output of that call, the full text of one message (named by its history index `i`), or one sentence of an assistant message still needs to stay in the history verbatim. Loaded skill instructions are load-bearing state and must be kept verbatim. Whatever is not kept is deleted or shortened permanently, but the assistant can always re-run a tool or re-read a file.'
 
-const FILE_READ_TOOLS = new Set(['Read', 'read_file', 'ReadFile', 'view_file'])
-const SKILL_PATH_KEYS = ['file_path', 'path', 'filePath', 'Path'] as const
+const FILE_READ_TOOLS = new Set(['read', 'read_file', 'readfile', 'view_file', 'read_text_file', 'get_file_contents'])
+const SKILL_PATH_KEYS = ['file_path', 'path', 'Path', 'filePath', 'filepath', 'target_file'] as const
 const SKILL_PATH = /(?:^|[\\/])SKILL\.md$/
 const SKILL_MARKER = /<(?:pinned_skill|reloaded_skill)/
+const MCP_TOOL_PREFIX = /^mcp__.*?__/
 
 export const hasSkillMarker = (text: string): boolean => SKILL_MARKER.test(text)
 
+function isFileReadTool(tool: string): boolean {
+  const base = tool.replace(MCP_TOOL_PREFIX, '').toLowerCase()
+  return FILE_READ_TOOLS.has(base)
+}
+
 export function isSkillCall(tool: string, input: Record<string, unknown>): boolean {
   if (tool === 'Skill') return true
-  if (!FILE_READ_TOOLS.has(tool)) return false
+  if (!isFileReadTool(tool)) return false
   return SKILL_PATH_KEYS.some((key) => {
     const value = input[key]
     return typeof value === 'string' && SKILL_PATH.test(value.trim())

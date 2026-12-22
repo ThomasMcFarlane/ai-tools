@@ -1067,6 +1067,29 @@ describe('loaded skill protection', () => {
     expect(out.flatMap((m) => m.toolResults ?? []).every((r) => r.text === body)).toBe(true)
   })
 
+  test('MCP-prefixed file-read calls targeting SKILL.md are protected while non-skill reads remain compactable', async () => {
+    expect(isSkillCall('mcp__files__read_file', { path: '/abs/skills/inbox/SKILL.md' })).toBe(true)
+    expect(isSkillCall('mcp__fs__read_text_file', { filepath: '/abs/skills/inbox/SKILL.md' })).toBe(true)
+    expect(isSkillCall('mcp__github__get_file_contents', { target_file: 'skills/inbox/SKILL.md' })).toBe(true)
+    expect(isSkillCall('mcp__files__read_file', { path: '/abs/README.md' })).toBe(false)
+
+    const skillBody = long(2000, 's')
+    const readmeBody = long(2000, 'r')
+    const messages = [
+      user('start'),
+      ...toolPair('mcp-skill', 'mcp__files__read_file', { path: '/abs/skills/inbox/SKILL.md' }, skillBody),
+      ...toolPair('mcp-readme', 'mcp__files__read_file', { path: '/abs/README.md' }, readmeBody),
+      ...tail(),
+    ]
+    const jev = fakeJev({}, 0)
+    const { messages: out } = await compact(messages, jev.ask)
+    expect(jev.asked).toEqual(['call_t2', 'result_t2'])
+    expect(pairsIntact(out)).toBe(true)
+    expect(out.flatMap((m) => m.toolUses).map((t) => t.tool_use_id)).toEqual(['mcp-skill'])
+    expect(out.flatMap((m) => m.toolResults ?? []).map((r) => r.tool_use_id)).toEqual(['mcp-skill'])
+    expect(out.flatMap((m) => m.toolResults ?? [])[0]?.text).toBe(skillBody)
+  })
+
   test('messages with <pinned_skill or <reloaded_skill markers are protected from abridging, stubbing and word compression', async () => {
     expect(hasSkillMarker('<pinned_skill name="inbox">rules</pinned_skill>')).toBe(true)
     expect(hasSkillMarker('<reloaded_skill name="momento-openui">rules</reloaded_skill>')).toBe(true)
