@@ -1,0 +1,10 @@
+baseUrl: https://example.com
+routes:
+  - path: /articles/getting-started
+    kind: content
+    history: push
+    expectedStatus: 200
+  - path: /articles?sort=newest&status=open
+    kind: filter
+    history: replace
+    expectedStatus: 200

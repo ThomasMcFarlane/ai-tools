@@ -1,0 +1,12 @@
+.card {
+  width: 600px;
+  max-width: 100%;
+}
+
+button:focus {
+  outline: none;
+}
+
+button:focus-visible {
+  outline: 2px solid #005fcc;
+}

@@ -1,0 +1,7 @@
+.hero {
+  width: 960px;
+}
+
+.nav-link:focus {
+  outline: none;
+}
