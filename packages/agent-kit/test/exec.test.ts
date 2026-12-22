@@ -11,6 +11,7 @@ interface FakeChild {
   stdinChunks: Buffer[];
   killedSignals: Array<NodeJS.Signals | number | undefined>;
   emitClose: (code: number | null, signal?: NodeJS.Signals | null) => void;
+  emitExit: (code: number | null, signal?: NodeJS.Signals | null) => void;
   emitError: (error: Error) => void;
 }
 
@@ -46,6 +47,9 @@ function createFakeChild(): FakeChild {
       stdout.end();
       stderr.end();
       emitter.emit('close', code, signal);
+    },
+    emitExit(code: number | null, signal: NodeJS.Signals | null = null) {
+      emitter.emit('exit', code, signal);
     },
     emitError(error: Error) {
       emitter.emit('error', error);
@@ -183,5 +187,92 @@ describe('runCommand', () => {
     expect(result.command).toBe('check');
     expect(result.args).toEqual(['--all']);
     expect(result.stdout).toBe('[REDACTED]');
+  });
+
+  it('sends SIGKILL immediately and destroys stdio when killGraceMs is 0', async () => {
+    const fake = createFakeChild();
+    const spawnImpl: SpawnImpl = () => {
+      setTimeout(() => {
+        fake.emitExit(null, 'SIGKILL');
+      }, 30);
+      return fake.process;
+    };
+
+    const result = await runCommand('hung', [], {
+      timeoutMs: 10,
+      killGraceMs: 0,
+      spawnImpl,
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(result.signal).toBe('SIGKILL');
+    expect(fake.killedSignals).toEqual(['SIGKILL']);
+    expect(fake.stdout.destroyed).toBe(true);
+    expect(fake.stderr.destroyed).toBe(true);
+  });
+
+  it('handles maxOutputBytes: 0 and multi-chunk truncation cleanly', async () => {
+    const zeroFake = createFakeChild();
+    const zeroResult = await runCommand('noisy', [], {
+      maxOutputBytes: 0,
+      spawnImpl: () => {
+        queueMicrotask(() => {
+          zeroFake.stdout.write('hello');
+          zeroFake.stderr.write('err');
+          zeroFake.emitClose(0);
+        });
+        return zeroFake.process;
+      },
+    });
+
+    expect(zeroResult.stdout).toBe('');
+    expect(zeroResult.stderr).toBe('');
+    expect(zeroResult.stdoutTruncated).toBe(true);
+    expect(zeroResult.stderrTruncated).toBe(true);
+
+    const multiFake = createFakeChild();
+    const multiResult = await runCommand('chunked', [], {
+      maxOutputBytes: 5,
+      spawnImpl: () => {
+        queueMicrotask(() => {
+          multiFake.stdout.write('abc');
+          multiFake.stdout.write('defgh');
+          multiFake.stdout.write('ijk');
+          multiFake.emitClose(0);
+        });
+        return multiFake.process;
+      },
+    });
+
+    expect(multiResult.stdout).toBe('abcde');
+    expect(multiResult.stdoutTruncated).toBe(true);
+  });
+
+  it('rejects when spawnImpl throws synchronously', async () => {
+    const spawnImpl: SpawnImpl = () => {
+      throw new Error('sync spawn failure');
+    };
+
+    await expect(runCommand('bad', [], { spawnImpl })).rejects.toThrow('sync spawn failure');
+  });
+
+  it('concatenates default and per-call extraRedactPatterns in createExecRunner', async () => {
+    const fake = createFakeChild();
+    const runner = createExecRunner({
+      redact: true,
+      extraRedactPatterns: [/DEFAULT-\d+/],
+      spawnImpl: () => {
+        queueMicrotask(() => {
+          fake.stdout.write('a=DEFAULT-123 b=CALL-456');
+          fake.emitClose(0);
+        });
+        return fake.process;
+      },
+    });
+
+    const result = await runner.run('check', [], {
+      extraRedactPatterns: [/CALL-\d+/],
+    });
+    expect(result.stdout).toBe('a=[REDACTED] b=[REDACTED]');
   });
 });

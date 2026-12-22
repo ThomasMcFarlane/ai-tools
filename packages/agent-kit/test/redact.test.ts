@@ -86,6 +86,64 @@ describe('redactSecrets', () => {
     const input = 'GET https://example.com/items?page=2 -> 200 OK (14ms)';
     expect(redactSecrets(input)).toBe(input);
   });
+
+  it('does not redact ordinary English prose starting with Basic or Bearer', () => {
+    const lines = [
+      'Basic authentication failed',
+      'Basic configuration check passed',
+      'Bearer authentication required',
+    ];
+    for (const line of lines) {
+      expect(redactSecrets(line)).toBe(line);
+    }
+  });
+
+  it('redacts non-Bearer Authorization headers and multi-token credential values', () => {
+    const input = [
+      'Authorization: Token tok_abc123',
+      'Authorization: ApiKey key-xyz-987',
+      'Authorization: Digest opaque-digest-value',
+      'Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/20260101 SignedHeaders=host',
+    ].join('\n');
+    expect(redactSecrets(input)).toBe(
+      [
+        'Authorization: Token [REDACTED]',
+        'Authorization: ApiKey [REDACTED]',
+        'Authorization: Digest [REDACTED]',
+        'Authorization: [REDACTED]',
+      ].join('\n'),
+    );
+  });
+
+  it('redacts JSON key-value secrets, quoted values with spaces and query parameters', () => {
+    expect(redactSecrets('{"password": "hunter2", "user": "alice"}')).toBe(
+      '{"password": "[REDACTED]", "user": "alice"}',
+    );
+    expect(redactSecrets('password="my secret pass" other=ok')).toBe(
+      'password="[REDACTED]" other=ok',
+    );
+    expect(redactSecrets('https://example.com/items?token=abc123&page=2')).toBe(
+      'https://example.com/items?token=[REDACTED]&page=2',
+    );
+  });
+
+  it('redacts URL userinfo credentials', () => {
+    expect(redactSecrets('https://alice:s3cr3t@example.com/path')).toBe(
+      'https://alice:[REDACTED]@example.com/path',
+    );
+    expect(redactSecrets('postgres://admin:secret@db.example.com/app')).toBe(
+      'postgres://admin:[REDACTED]@db.example.com/app',
+    );
+  });
+
+  it('completes quickly on adversarial repeated token-like strings without ReDoS', () => {
+    const input = 'a-token-'.repeat(2000) + 'end';
+    const started = performance.now();
+    const out = redactSecrets(input);
+    const elapsedMs = performance.now() - started;
+    expect(out).toBe(input);
+    expect(elapsedMs).toBeLessThan(100);
+  });
 });
 
 describe('redactObject', () => {
@@ -140,5 +198,66 @@ describe('redactObject', () => {
   it('preserves null and undefined on sensitive keys', () => {
     const out = redactObject({ token: null, password: undefined, safe: 'ok' });
     expect(out).toEqual({ token: null, password: undefined, safe: 'ok' });
+  });
+
+  it('handles Map, Set, URL, Error, Buffer and Uint8Array without collapsing them', () => {
+    const secret = 'ghp_1234567890abcdefghij1234567890abcd';
+    const map = new Map<string, unknown>([
+      ['password', 'hunter2'],
+      ['note', `saw ${secret}`],
+      ['empty', null],
+    ]);
+    const set = new Set<string>(['ok', `Bearer ${secret}`]);
+    const url = new URL('https://alice:s3cr3t@example.com/path?token=abc123&page=2');
+    const cause = new Error(`inner password="my secret pass"`);
+    const err = new Error(`outer ${secret}`, { cause });
+    const buf = Buffer.from(`token=${secret}`, 'utf8');
+    const bytes = new Uint8Array(Buffer.from(`api_key=mysecret123`, 'utf8'));
+    const rawBytes = new Uint8Array([0xff, 0x00, 0xfe]);
+
+    const out = redactObject({ map, set, url, err, buf, bytes, rawBytes });
+
+    expect(out.map).toBeInstanceOf(Map);
+    expect(out.map.get('password')).toBe('[REDACTED]');
+    expect(out.map.get('note')).toBe('saw [REDACTED]');
+    expect(out.map.get('empty')).toBeNull();
+    expect(map.get('password')).toBe('hunter2');
+
+    expect(out.set).toBeInstanceOf(Set);
+    expect([...out.set]).toEqual(['ok', 'Bearer [REDACTED]']);
+
+    expect(out.url).toBeInstanceOf(URL);
+    expect(out.url.href).not.toContain('s3cr3t');
+    expect(out.url.href).not.toContain('abc123');
+    expect(out.url.searchParams.get('page')).toBe('2');
+
+    expect(out.err).toBeInstanceOf(Error);
+    expect(out.err.message).toBe('outer [REDACTED]');
+    expect((out.err as Error & { cause?: Error }).cause?.message).toBe(
+      'inner password="[REDACTED]"',
+    );
+
+    expect(Buffer.isBuffer(out.buf)).toBe(true);
+    expect(out.buf.toString('utf8')).toBe('token=[REDACTED]');
+
+    expect(out.bytes).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(out.bytes).toString('utf8')).toBe('api_key=[REDACTED]');
+
+    expect(out.rawBytes).toBeInstanceOf(Uint8Array);
+    expect([...out.rawBytes]).toEqual([0xff, 0x00, 0xfe]);
+  });
+
+  it('copies __proto__ as an own property safely', () => {
+    const input = JSON.parse('{"__proto__":{"token":"secret123","safe":"ok"}}') as Record<
+      string,
+      unknown
+    >;
+    const out = redactObject(input);
+    expect(Object.prototype.hasOwnProperty.call(out, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(out, '__proto__')?.value).toEqual({
+      token: '[REDACTED]',
+      safe: 'ok',
+    });
   });
 });

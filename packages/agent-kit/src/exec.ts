@@ -74,7 +74,7 @@ function createBoundedBuffer(maxBytes: number): BoundedBuffer {
         chunks.push(chunk);
         totalBytes += chunk.length;
       } else {
-        chunks.push(chunk.subarray(0, remaining));
+        chunks.push(Buffer.from(chunk.subarray(0, remaining)));
         totalBytes += remaining;
         truncated = true;
       }
@@ -105,6 +105,7 @@ export async function runCommand(
     let timedOut = false;
     let timeoutHandle: NodeJS.Timeout | undefined;
     let killHandle: NodeJS.Timeout | undefined;
+    let exitFallbackHandle: NodeJS.Timeout | undefined;
 
     const stdoutBuf = createBoundedBuffer(maxOutputBytes);
     const stderrBuf = createBoundedBuffer(maxOutputBytes);
@@ -131,26 +132,62 @@ export async function runCommand(
         clearTimeout(killHandle);
         killHandle = undefined;
       }
+      if (exitFallbackHandle !== undefined) {
+        clearTimeout(exitFallbackHandle);
+        exitFallbackHandle = undefined;
+      }
+    };
+
+    const finalize = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return;
+      settled = true;
+      cleanupTimers();
+      const rawStdout = stdoutBuf.toString();
+      const rawStderr = stderrBuf.toString();
+      resolve({
+        command: cmd,
+        args: [...args],
+        exitCode: code,
+        signal,
+        stdout: shouldRedact ? redactSecrets(rawStdout, opts.extraRedactPatterns) : rawStdout,
+        stderr: shouldRedact ? redactSecrets(rawStderr, opts.extraRedactPatterns) : rawStderr,
+        stdoutTruncated: stdoutBuf.truncated,
+        stderrTruncated: stderrBuf.truncated,
+        timedOut,
+        durationMs: Date.now() - startedAt,
+      });
+    };
+
+    const destroyStdio = (): void => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+
+    const forceKill = (): void => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Process may have already exited.
+      }
+      destroyStdio();
     };
 
     if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
       timeoutHandle = setTimeout(() => {
         timedOut = true;
+        if (killGraceMs <= 0) {
+          forceKill();
+          return;
+        }
         try {
           child.kill('SIGTERM');
         } catch {
           // Process may have already exited.
         }
-        if (killGraceMs > 0) {
-          killHandle = setTimeout(() => {
-            try {
-              child.kill('SIGKILL');
-            } catch {
-              // Process may have already exited.
-            }
-          }, killGraceMs);
-          killHandle.unref?.();
-        }
+        killHandle = setTimeout(() => {
+          forceKill();
+        }, killGraceMs);
+        killHandle.unref?.();
       }, timeoutMs);
       timeoutHandle.unref?.();
     }
@@ -170,24 +207,17 @@ export async function runCommand(
       reject(error);
     });
 
+    child.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled || !timedOut) return;
+      destroyStdio();
+      exitFallbackHandle = setTimeout(() => {
+        finalize(code, signal);
+      }, 25);
+      exitFallbackHandle.unref?.();
+    });
+
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-      if (settled) return;
-      settled = true;
-      cleanupTimers();
-      const rawStdout = stdoutBuf.toString();
-      const rawStderr = stderrBuf.toString();
-      resolve({
-        command: cmd,
-        args: [...args],
-        exitCode: code,
-        signal,
-        stdout: shouldRedact ? redactSecrets(rawStdout, opts.extraRedactPatterns) : rawStdout,
-        stderr: shouldRedact ? redactSecrets(rawStderr, opts.extraRedactPatterns) : rawStderr,
-        stdoutTruncated: stdoutBuf.truncated,
-        stderrTruncated: stderrBuf.truncated,
-        timedOut,
-        durationMs: Date.now() - startedAt,
-      });
+      finalize(code, signal);
     });
 
     if (child.stdin) {
@@ -206,7 +236,15 @@ export async function runCommand(
 export function createExecRunner(defaultOpts: RunCommandOptions = {}): ExecRunner {
   return {
     run(cmd: string, args: readonly string[], opts: RunCommandOptions = {}): Promise<ExecResult> {
-      return runCommand(cmd, args, { ...defaultOpts, ...opts });
+      const extraRedactPatterns =
+        defaultOpts.extraRedactPatterns && opts.extraRedactPatterns
+          ? [...defaultOpts.extraRedactPatterns, ...opts.extraRedactPatterns]
+          : (opts.extraRedactPatterns ?? defaultOpts.extraRedactPatterns);
+      return runCommand(cmd, args, {
+        ...defaultOpts,
+        ...opts,
+        ...(extraRedactPatterns !== undefined ? { extraRedactPatterns } : {}),
+      });
     },
   };
 }

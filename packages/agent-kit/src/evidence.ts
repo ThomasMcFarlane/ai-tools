@@ -57,8 +57,8 @@ export const EvidenceEnvelopeSchema = z.object({
   command: z.string().min(1),
   target: z.string().min(1),
   revision: z.string().min(1).optional(),
-  startedAt: z.string().datetime(),
-  finishedAt: z.string().datetime(),
+  startedAt: z.string().datetime({ offset: true }),
+  finishedAt: z.string().datetime({ offset: true }),
   status: EnvelopeStatusSchema,
   summary: z.string(),
   checks: z.array(EvidenceCheckSchema),
@@ -105,6 +105,17 @@ export function computeEvidenceStatus(
   return 'pass';
 }
 
+function redactLocation(
+  location: EvidenceLocation,
+  extraPatterns?: readonly RegExp[],
+): EvidenceLocation {
+  return {
+    ...location,
+    ...(location.path !== undefined ? { path: redactSecrets(location.path, extraPatterns) } : {}),
+    ...(location.url !== undefined ? { url: redactSecrets(location.url, extraPatterns) } : {}),
+  };
+}
+
 function redactFinding(
   finding: EvidenceFinding,
   extraPatterns?: readonly RegExp[],
@@ -113,6 +124,9 @@ function redactFinding(
     ...finding,
     title: redactSecrets(finding.title, extraPatterns),
     message: redactSecrets(finding.message, extraPatterns),
+    ...(finding.location !== undefined
+      ? { location: redactLocation(finding.location, extraPatterns) }
+      : {}),
     ...(finding.snippet !== undefined
       ? { snippet: redactSecrets(finding.snippet, extraPatterns) }
       : {}),
@@ -164,8 +178,8 @@ export function createEvidenceEnvelope(
     schemaVersion: '1.0',
     agent: input.agent,
     agentVersion: input.agentVersion,
-    command: input.command,
-    target: input.target,
+    command: shouldRedact ? redactSecrets(input.command, extraPatterns) : input.command,
+    target: shouldRedact ? redactSecrets(input.target, extraPatterns) : input.target,
     ...(input.revision !== undefined ? { revision: input.revision } : {}),
     startedAt: input.startedAt,
     finishedAt: input.finishedAt,

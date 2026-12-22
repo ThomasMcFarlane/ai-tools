@@ -171,9 +171,16 @@ describe('computeEvidenceStatus and createEvidenceEnvelope', () => {
 
   it('redacts sensitive data across envelope fields when redact is enabled', () => {
     const secret = 'ghp_1234567890abcdefghij1234567890abcd';
+    const originalLocation = {
+      path: `/srv/deploy/${secret}/config.env`,
+      url: 'https://alice:s3cr3t@example.com/api?token=abc123&page=2',
+      line: 4,
+    };
     const envelope = createEvidenceEnvelope(
       baseInput({
-        summary: `Found ${secret} in repo`,
+        command: `audit-agent scan --token=${secret} CUSTOM-999`,
+        target: 'https://alice:s3cr3t@example.com/app',
+        summary: `Found ${secret} and CUSTOM-111 in repo`,
         checks: [
           {
             id: 'c-1',
@@ -190,6 +197,7 @@ describe('computeEvidenceStatus and createEvidenceEnvelope', () => {
             severity: 'high',
             title: `Leaked ${secret}`,
             message: `Saw ${secret} on line 4`,
+            location: originalLocation,
             snippet: `TOKEN=${secret}`,
             remediation: `Revoke ${secret}`,
             metadata: { password: 'raw-password', note: `ref ${secret}` },
@@ -205,14 +213,23 @@ describe('computeEvidenceStatus and createEvidenceEnvelope', () => {
         ],
         metadata: { secret: 'top-secret', safe: 'visible' },
       }),
-      { redact: true },
+      { redact: true, extraRedactPatterns: [/CUSTOM-\d+/] },
     );
 
-    expect(envelope.summary).toBe('Found [REDACTED] in repo');
+    expect(envelope.command).toBe('audit-agent scan --token=[REDACTED] [REDACTED]');
+    expect(envelope.target).toBe('https://alice:[REDACTED]@example.com/app');
+    expect(envelope.summary).toBe('Found [REDACTED] and [REDACTED] in repo');
     expect(envelope.checks[0]?.details).toBe('Authorization: Bearer [REDACTED]');
     expect(envelope.checks[0]?.metadata).toEqual({ apiKey: '[REDACTED]' });
     expect(envelope.findings[0]?.title).toBe('Leaked [REDACTED]');
     expect(envelope.findings[0]?.message).toBe('Saw [REDACTED] on line 4');
+    expect(envelope.findings[0]?.location).toEqual({
+      path: '/srv/deploy/[REDACTED]/config.env',
+      url: 'https://alice:[REDACTED]@example.com/api?token=[REDACTED]&page=2',
+      line: 4,
+    });
+    expect(originalLocation.path).toContain(secret);
+    expect(originalLocation.url).toContain('s3cr3t');
     expect(envelope.findings[0]?.snippet).toBe('TOKEN=[REDACTED]');
     expect(envelope.findings[0]?.remediation).toBe('Revoke [REDACTED]');
     expect(envelope.findings[0]?.metadata).toEqual({
@@ -224,7 +241,7 @@ describe('computeEvidenceStatus and createEvidenceEnvelope', () => {
     expect(envelope.metadata).toEqual({ secret: '[REDACTED]', safe: 'visible' });
   });
 
-  it('validates output strictly against EvidenceEnvelopeSchema', () => {
+  it('validates output strictly against EvidenceEnvelopeSchema including timezone offsets', () => {
     expect(() =>
       createEvidenceEnvelope(
         baseInput({
@@ -232,6 +249,14 @@ describe('computeEvidenceStatus and createEvidenceEnvelope', () => {
         }),
       ),
     ).toThrow();
+
+    const withOffset = createEvidenceEnvelope(
+      baseInput({
+        startedAt: '2026-01-01T17:00:00+07:00',
+        finishedAt: '2026-01-01T17:00:05+07:00',
+      }),
+    );
+    expect(EvidenceEnvelopeSchema.safeParse(withOffset).success).toBe(true);
 
     const valid = createEvidenceEnvelope(baseInput());
     expect(EvidenceEnvelopeSchema.safeParse(valid).success).toBe(true);
