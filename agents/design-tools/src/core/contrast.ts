@@ -43,28 +43,28 @@ function clampAlpha(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
+const STRICT_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
 function parseAlpha(raw: string): number {
   const trimmed = raw.trim();
   if (trimmed.endsWith('%')) {
-    const pct = Number(trimmed.slice(0, -1));
-    if (!Number.isFinite(pct)) throw new Error(`invalid alpha value: ${raw}`);
-    return clampAlpha(pct / 100);
+    const numericPart = trimmed.slice(0, -1);
+    if (!STRICT_NUMBER_RE.test(numericPart)) throw new Error(`invalid alpha value: ${raw}`);
+    return clampAlpha(Number(numericPart) / 100);
   }
-  const num = Number(trimmed);
-  if (!Number.isFinite(num)) throw new Error(`invalid alpha value: ${raw}`);
-  return clampAlpha(num);
+  if (!STRICT_NUMBER_RE.test(trimmed)) throw new Error(`invalid alpha value: ${raw}`);
+  return clampAlpha(Number(trimmed));
 }
 
 function parseChannel(raw: string): number {
   const trimmed = raw.trim();
   if (trimmed.endsWith('%')) {
-    const pct = Number(trimmed.slice(0, -1));
-    if (!Number.isFinite(pct)) throw new Error(`invalid colour channel: ${raw}`);
-    return clampChannel((pct / 100) * 255);
+    const numericPart = trimmed.slice(0, -1);
+    if (!STRICT_NUMBER_RE.test(numericPart)) throw new Error(`invalid colour channel: ${raw}`);
+    return clampChannel((Number(numericPart) / 100) * 255);
   }
-  const num = Number(trimmed);
-  if (!Number.isFinite(num)) throw new Error(`invalid colour channel: ${raw}`);
-  return clampChannel(num);
+  if (!STRICT_NUMBER_RE.test(trimmed)) throw new Error(`invalid colour channel: ${raw}`);
+  return clampChannel(Number(trimmed));
 }
 
 export function parseColor(input: string): RgbaColor {
@@ -130,16 +130,24 @@ export function parseColor(input: string): RgbaColor {
         a: parts.length === 4 ? parseAlpha(parts[3]!) : 1,
       };
     }
-    const [rgbPart, alphaPart] = inner.split('/').map((part) => part.trim());
-    const channels = (rgbPart ?? '').split(/\s+/).filter(Boolean);
+    const slashParts = inner.split('/');
+    if (slashParts.length > 2) {
+      throw new Error(`invalid rgb colour: ${input}`);
+    }
+    const rgbPart = slashParts[0]!.trim();
+    const alphaPart = slashParts[1]?.trim();
+    const channels = rgbPart.split(/\s+/).filter(Boolean);
     if (channels.length !== 3) {
+      throw new Error(`invalid rgb colour: ${input}`);
+    }
+    if (slashParts.length === 2 && (alphaPart === undefined || alphaPart === '')) {
       throw new Error(`invalid rgb colour: ${input}`);
     }
     return {
       r: parseChannel(channels[0]!),
       g: parseChannel(channels[1]!),
       b: parseChannel(channels[2]!),
-      a: alphaPart !== undefined && alphaPart !== '' ? parseAlpha(alphaPart) : 1,
+      a: slashParts.length === 2 ? parseAlpha(alphaPart!) : 1,
     };
   }
 
@@ -160,7 +168,7 @@ export function compositeOver(fg: RgbaColor, bg: RgbaColor): RgbaColor {
 
 function lineariseChannel(channel255: number): number {
   const s = channel255 / 255;
-  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
 }
 
 export function relativeLuminance(color: RgbaColor): number {
@@ -170,14 +178,18 @@ export function relativeLuminance(color: RgbaColor): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-export function contrastRatio(foreground: RgbaColor, background: RgbaColor): number {
+function rawContrastRatio(foreground: RgbaColor, background: RgbaColor): number {
   const opaqueBg = background.a < 1 ? compositeOver(background, NAMED_COLORS.white!) : background;
   const effectiveFg = foreground.a < 1 ? compositeOver(foreground, opaqueBg) : foreground;
   const l1 = relativeLuminance(effectiveFg);
   const l2 = relativeLuminance(opaqueBg);
   const lighter = Math.max(l1, l2);
   const darker = Math.min(l1, l2);
-  return Number(((lighter + 0.05) / (darker + 0.05)).toFixed(2));
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+export function contrastRatio(foreground: RgbaColor, background: RgbaColor): number {
+  return Number(rawContrastRatio(foreground, background).toFixed(2));
 }
 
 export function isLargeText(fontSizePx: number, fontWeight = 400): boolean {
@@ -191,12 +203,13 @@ export function evaluateContrast(
 ): ContrastResult {
   const fg = parseColor(foreground);
   const bg = parseColor(background);
-  const ratio = contrastRatio(fg, bg);
+  const rawRatio = rawContrastRatio(fg, bg);
+  const ratio = Number(rawRatio.toFixed(2));
   const largeText = opts.large === true;
   const threshold = largeText ? 3.0 : 4.5;
   const aaaThreshold = largeText ? 4.5 : 7.0;
-  const passAA = ratio >= threshold;
-  const passAAA = ratio >= aaaThreshold;
+  const passAA = rawRatio >= threshold;
+  const passAAA = rawRatio >= aaaThreshold;
 
   return {
     foreground,

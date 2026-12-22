@@ -57,5 +57,17 @@ describe('WCAG contrast math', () => {
   it('throws on invalid colour inputs', () => {
     expect(() => parseColor('not-a-colour')).toThrow(/unsupported colour format/);
     expect(() => parseColor('#12345')).toThrow(/invalid hex colour/);
+    expect(() => parseColor('rgb(, , )')).toThrow(/invalid colour channel/);
+    expect(() => parseColor('rgba(255, 0, 0, )')).toThrow(/invalid alpha value/);
+    expect(() => parseColor('rgb(255 0 0 / 0.5 / 0.2)')).toThrow(/invalid rgb colour/);
+    expect(() => parseColor('rgb(255 0 0 / )')).toThrow(/invalid rgb colour/);
+  });
+
+  it('fails borderline contrast ratios below 4.5 even when display ratio rounds to 4.5', () => {
+    // #737874 on #ffffff has an unrounded contrast ratio of ~4.499:1
+    const result = evaluateContrast('#737874', '#ffffff');
+    expect(result.ratio).toBe(4.5);
+    expect(result.passAA).toBe(false);
+    expect(result.pass).toBe(false);
   });
 });

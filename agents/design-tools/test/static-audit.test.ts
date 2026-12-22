@@ -2,7 +2,7 @@ import { resolve } from 'node:path';
 import { EvidenceEnvelopeSchema } from '@ai-tools/agent-kit';
 import { describe, expect, it } from 'vitest';
 import { DesignAuditor } from '../src/core/auditor.js';
-import { auditHtmlContent, runStaticAudit } from '../src/core/static-audit.js';
+import { auditCssContent, auditHtmlContent, runStaticAudit } from '../src/core/static-audit.js';
 
 describe('static HTML and CSS audit', () => {
   it('passes clean fixture directory with exit code 0', async () => {
@@ -46,5 +46,38 @@ describe('static HTML and CSS audit', () => {
     expect(result.exitCode).toBe(2);
     expect(result.envelope.status).toBe('error');
     expect(() => runStaticAudit('/path/that/does/not/exist')).toThrow(/does not exist/);
+  });
+
+  it('reports exact selector line numbers and skips desktop @media min-width rules for mobile overflow', () => {
+    const css = [
+      '.header {',
+      '  color: #111;',
+      '}',
+      '',
+      '@media (min-width: 768px) {',
+      '  .desktop-grid {',
+      '    width: 960px;',
+      '  }',
+      '}',
+      '',
+      '.mobile-card {',
+      '  width: 500px;',
+      '}',
+    ].join('\n');
+
+    const findings = auditCssContent('styles.css', css);
+    expect(findings).toHaveLength(1);
+    expect(findings[0]?.ruleId).toBe('css.fixed-width-overflow');
+    expect(findings[0]?.location?.line).toBe(11);
+  });
+
+  it('handles adversarial unclosed <a and <meta tags in linear time', () => {
+    const adversarial = `<!doctype html><html><head>${'<meta '.repeat(25_000)}${'<a '.repeat(25_000)}</head><body></body></html>`;
+    const started = performance.now();
+    const findings = auditHtmlContent('adversarial.html', adversarial);
+    const elapsedMs = performance.now() - started;
+
+    expect(findings.map((f) => f.ruleId)).toContain('html.missing-viewport-meta');
+    expect(elapsedMs).toBeLessThan(100);
   });
 });

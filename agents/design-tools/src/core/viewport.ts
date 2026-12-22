@@ -48,6 +48,7 @@ export interface FocusableElement {
   accessibleName: string;
   outlineStyle: string;
   outlineWidth: string;
+  focusOutlineSuppressed?: boolean;
   hasFocusVisibleRule?: boolean;
 }
 
@@ -265,18 +266,14 @@ export function evaluateViewportSnapshot(
       });
     }
 
-    const outlineRemoved =
-      el.outlineStyle.toLowerCase() === 'none' ||
-      el.outlineWidth === '0px' ||
-      el.outlineWidth === '0';
-    if (outlineRemoved && el.hasFocusVisibleRule === false) {
+    if (el.focusOutlineSuppressed === true && el.hasFocusVisibleRule !== true) {
       focusIssues += 1;
       findings.push({
         id: `viewport-${vpKey}-focus-trap-${idx + 1}`,
         ruleId: 'a11y.focus-outline-none',
         severity: 'high',
         title: `Focus indicator suppressed on "${el.selector}" at ${vpKey}`,
-        message: `Element "${el.selector}" uses outline: none without a :focus-visible style.`,
+        message: `Element "${el.selector}" suppresses its :focus outline without an applicable :focus-visible style.`,
         location: { url: snapshot.url },
         snippet: el.selector,
         remediation: 'Define a visible :focus-visible outline or focus ring.',
@@ -404,20 +401,124 @@ const DOM_INSPECTION_SCRIPT = `(() => {
     return tag + cls;
   };
 
-  let hasFocusVisibleRule = false;
+  const focusSuppressSelectors = [];
+  const focusVisibleSelectors = [];
+  const collectStyleRules = (ruleList) => {
+    for (const rule of Array.from(ruleList || [])) {
+      if (rule.type === 1 && rule.selectorText) {
+        const style = rule.style;
+        const suppressesOutline =
+          Boolean(style) &&
+          (style.outlineStyle === 'none' ||
+            style.outline === 'none' ||
+            style.outline === '0' ||
+            style.outline === '0px' ||
+            style.outlineWidth === '0px' ||
+            style.outlineWidth === '0');
+        const hasVisibleIndicator =
+          Boolean(style) &&
+          ((Boolean(style.outlineStyle) && style.outlineStyle !== 'none') ||
+            (Boolean(style.outlineWidth) &&
+              style.outlineWidth !== '0px' &&
+              style.outlineWidth !== '0') ||
+            (Boolean(style.boxShadow) && style.boxShadow !== 'none') ||
+            Boolean(style.borderColor));
+
+        for (const rawSel of rule.selectorText.split(',')) {
+          const sel = rawSel.trim();
+          if (!sel) continue;
+          const excludesFocusVisible = /:not\\(\\s*:focus-visible\\s*\\)/.test(sel);
+          if (/:focus-visible\\b/.test(sel) && !excludesFocusVisible) {
+            if (hasVisibleIndicator) {
+              const baseSel = sel.replace(/:focus-visible\\b/g, '').trim() || '*';
+              focusVisibleSelectors.push(baseSel);
+            }
+          } else if (
+            /:focus\\b/.test(sel) &&
+            !/:focus-within\\b/.test(sel) &&
+            !excludesFocusVisible
+          ) {
+            if (suppressesOutline && !hasVisibleIndicator) {
+              const baseSel = sel.replace(/:focus\\b/g, '').trim() || '*';
+              focusSuppressSelectors.push(baseSel);
+            }
+          }
+        }
+      } else if (rule.cssRules) {
+        if (rule.media && typeof window.matchMedia === 'function') {
+          if (!window.matchMedia(rule.media.mediaText).matches) continue;
+        }
+        collectStyleRules(rule.cssRules);
+      }
+    }
+  };
   for (const sheet of Array.from(document.styleSheets)) {
     try {
-      for (const rule of Array.from(sheet.cssRules || [])) {
-        if (rule.selectorText && rule.selectorText.includes(':focus-visible')) {
-          hasFocusVisibleRule = true;
-          break;
-        }
-      }
+      collectStyleRules(sheet.cssRules);
     } catch {
       // Cross-origin stylesheets cannot be read.
     }
-    if (hasFocusVisibleRule) break;
   }
+
+  const matchesAnySelector = (el, selectors) => {
+    for (const candidate of selectors) {
+      try {
+        if (el.matches(candidate)) return true;
+      } catch {
+        // Ignore selectors that cannot be evaluated via Element.matches.
+      }
+    }
+    return false;
+  };
+
+  const computeAccessibleName = (el) => {
+    const labelledBy = (el.getAttribute('aria-labelledby') || '').trim();
+    if (labelledBy) {
+      const labelledText = labelledBy
+        .split(/\\s+/)
+        .map((id) => {
+          const target = document.getElementById(id);
+          return target ? (target.textContent || '').trim() : '';
+        })
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (labelledText) return labelledText;
+    }
+
+    const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+    if (ariaLabel) return ariaLabel;
+
+    if (el.labels && el.labels.length > 0) {
+      const labelText = Array.from(el.labels)
+        .map((label) => (label.textContent || '').trim())
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (labelText) return labelText;
+    }
+
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input') {
+      const inputType = (el.getAttribute('type') || 'text').toLowerCase();
+      if (inputType === 'submit' || inputType === 'button' || inputType === 'reset') {
+        const val = (el.value || el.getAttribute('value') || '').trim();
+        if (val) return val;
+      }
+      if (inputType === 'image') {
+        const alt = (el.getAttribute('alt') || '').trim();
+        if (alt) return alt;
+      }
+    }
+
+    const imgAlt = (el.querySelector('img[alt]')?.getAttribute('alt') || '').trim();
+    if (imgAlt) return imgAlt;
+
+    const text = (el.textContent || '').trim();
+    if (text) return text;
+
+    return (el.getAttribute('title') || '').trim();
+  };
 
   const innerWidth = window.innerWidth;
   const scrollWidth = document.documentElement.scrollWidth;
@@ -446,10 +547,9 @@ const DOM_INSPECTION_SCRIPT = `(() => {
     if (style.display === 'none' || style.visibility === 'hidden') continue;
     const tag = el.tagName.toLowerCase();
     const sel = selectorFor(el);
-    const ariaLabel = el.getAttribute('aria-label') || el.getAttribute('title') || '';
-    const imgAlt = el.querySelector('img[alt]')?.getAttribute('alt') || '';
-    const text = (el.textContent || '').trim();
-    const accessibleName = (ariaLabel || imgAlt || text).trim();
+    const accessibleName = computeAccessibleName(el);
+    const focusOutlineSuppressed = matchesAnySelector(el, focusSuppressSelectors);
+    const elHasFocusVisible = matchesAnySelector(el, focusVisibleSelectors);
     touchTargets.push({
       selector: sel,
       tag,
@@ -463,7 +563,8 @@ const DOM_INSPECTION_SCRIPT = `(() => {
       accessibleName,
       outlineStyle: style.outlineStyle || '',
       outlineWidth: style.outlineWidth || '',
-      hasFocusVisibleRule,
+      focusOutlineSuppressed,
+      hasFocusVisibleRule: elHasFocusVisible,
     });
   }
 
@@ -507,11 +608,19 @@ const DOM_INSPECTION_SCRIPT = `(() => {
   };
 })()`;
 
-export function createBrowserPageInspector(launchOpts: LaunchOptions = {}): PageInspector {
+export function createBrowserPageInspector(
+  launchOpts: LaunchOptions = {},
+  launcher: (opts?: LaunchOptions) => Promise<BrowserSession> = launchBrowser,
+): PageInspector {
   let sessionPromise: Promise<BrowserSession> | null = null;
 
   const getSession = (): Promise<BrowserSession> => {
-    sessionPromise ??= launchBrowser(launchOpts);
+    if (sessionPromise === null) {
+      sessionPromise = launcher(launchOpts).catch((error) => {
+        sessionPromise = null;
+        throw error;
+      });
+    }
     return sessionPromise;
   };
 
@@ -525,12 +634,12 @@ export function createBrowserPageInspector(launchOpts: LaunchOptions = {}): Page
       const { targetId } = await session.client.send<{ targetId: string }>('Target.createTarget', {
         url: 'about:blank',
       });
-      const { sessionId } = await session.client.send<{ sessionId: string }>(
-        'Target.attachToTarget',
-        { targetId, flatten: true },
-      );
 
       try {
+        const { sessionId } = await session.client.send<{ sessionId: string }>(
+          'Target.attachToTarget',
+          { targetId, flatten: true },
+        );
         await session.client.send('Page.enable', {}, sessionId);
         await session.client.send(
           'Emulation.setDeviceMetricsOverride',

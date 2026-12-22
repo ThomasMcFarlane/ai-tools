@@ -5,11 +5,13 @@ import { EvidenceEnvelopeSchema } from '@ai-tools/agent-kit';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DesignAuditor } from '../src/core/auditor.js';
 import {
+  createBrowserPageInspector,
   evaluateViewportSnapshot,
   parseViewports,
   type PageInspector,
   type ViewportSnapshot,
 } from '../src/core/viewport.js';
+import type { BrowserSession } from '@ai-tools/agent-kit';
 
 const tempDirs: string[] = [];
 
@@ -120,6 +122,7 @@ describe('viewport audit engine', () => {
           accessibleName: '',
           outlineStyle: 'none',
           outlineWidth: '0px',
+          focusOutlineSuppressed: true,
           hasFocusVisibleRule: false,
         },
       ],
@@ -162,5 +165,82 @@ describe('viewport audit engine', () => {
     expect(result.exitCode).toBe(2);
     expect(result.envelope.status).toBe('error');
     expect(() => EvidenceEnvelopeSchema.parse(result.envelope)).not.toThrow();
+  });
+
+  it('does not flag unfocused elements with outlineStyle none when focus is not suppressed', () => {
+    const snapshot: ViewportSnapshot = {
+      ...makePassingSnapshot('https://example.com', 375, 812),
+      focusableElements: [
+        {
+          selector: 'button.default',
+          tag: 'button',
+          accessibleName: 'Save',
+          outlineStyle: 'none',
+          outlineWidth: '0px',
+          focusOutlineSuppressed: false,
+          hasFocusVisibleRule: false,
+        },
+      ],
+    };
+
+    const evaluated = evaluateViewportSnapshot(snapshot);
+    expect(evaluated.findings.map((f) => f.ruleId)).not.toContain('a11y.focus-outline-none');
+  });
+
+  it('closes target when Target.attachToTarget fails and retries after launch failure', async () => {
+    const sentMethods: string[] = [];
+    let launchAttempts = 0;
+
+    const fakeSession = {
+      client: {
+        async send<T = unknown>(method: string): Promise<T> {
+          sentMethods.push(method);
+          if (method === 'Target.createTarget') {
+            return { targetId: 'target-1' } as T;
+          }
+          if (method === 'Target.attachToTarget') {
+            throw new Error('attach failed');
+          }
+          return {} as T;
+        },
+        async waitFor() {
+          return {};
+        },
+        on() {
+          return () => undefined;
+        },
+        async close() {
+          return undefined;
+        },
+      },
+      async close() {
+        return undefined;
+      },
+    } as unknown as BrowserSession;
+
+    const inspector = createBrowserPageInspector({}, async () => {
+      launchAttempts += 1;
+      if (launchAttempts === 1) {
+        throw new Error('transient launch error');
+      }
+      return fakeSession;
+    });
+
+    await expect(
+      inspector.inspect('https://example.com', { width: 375, height: 812, mobile: true }),
+    ).rejects.toThrow(/transient launch error/);
+
+    await expect(
+      inspector.inspect('https://example.com', { width: 375, height: 812, mobile: true }),
+    ).rejects.toThrow(/attach failed/);
+
+    expect(launchAttempts).toBe(2);
+    expect(sentMethods).toEqual([
+      'Target.createTarget',
+      'Target.attachToTarget',
+      'Target.closeTarget',
+    ]);
+
+    await inspector.close?.();
   });
 });

@@ -75,6 +75,7 @@ export function parseSimpleYamlManifest(text: string): unknown {
   const result: Record<string, unknown> = {};
   const routes: Array<Record<string, unknown>> = [];
   let inRoutes = false;
+  let routeItemIndent: number | null = null;
   let currentRoute: Record<string, unknown> | null = null;
   let currentListKey: string | null = null;
 
@@ -85,8 +86,9 @@ export function parseSimpleYamlManifest(text: string): unknown {
     const indent = stripped.length - stripped.trimStart().length;
     const line = stripped.trim();
 
-    if (indent === 0) {
+    if (indent === 0 && !(inRoutes && line.startsWith('- '))) {
       inRoutes = false;
+      routeItemIndent = null;
       currentRoute = null;
       currentListKey = null;
       if (line === 'routes:') {
@@ -105,28 +107,40 @@ export function parseSimpleYamlManifest(text: string): unknown {
 
     if (!inRoutes) continue;
 
-    if (line.startsWith('- ') && indent <= 4) {
-      currentListKey = null;
-      const entryText = line.slice(2).trim();
-      const entry: Record<string, unknown> = {};
-      const sep = entryText.indexOf(':');
-      if (sep !== -1) {
-        const key = entryText.slice(0, sep).trim();
-        const val = entryText.slice(sep + 1).trim();
-        entry[key] = parseScalar(val);
-      }
-      routes.push(entry);
-      currentRoute = entry;
-      continue;
-    }
-
-    if (currentRoute !== null) {
-      if (line.startsWith('- ') && currentListKey !== null) {
+    if (line.startsWith('- ')) {
+      if (
+        currentRoute !== null &&
+        currentListKey !== null &&
+        routeItemIndent !== null &&
+        indent > routeItemIndent
+      ) {
         const arr = (currentRoute[currentListKey] as unknown[]) ?? [];
         arr.push(parseScalar(line.slice(2).trim()));
         currentRoute[currentListKey] = arr;
         continue;
       }
+
+      if (routeItemIndent === null) {
+        routeItemIndent = indent;
+      }
+
+      if (indent === routeItemIndent) {
+        currentListKey = null;
+        const entryText = line.slice(2).trim();
+        const entry: Record<string, unknown> = {};
+        const sep = entryText.indexOf(':');
+        if (sep !== -1) {
+          const key = entryText.slice(0, sep).trim();
+          const val = entryText.slice(sep + 1).trim();
+          entry[key] = parseScalar(val);
+        }
+        routes.push(entry);
+        currentRoute = entry;
+        continue;
+      }
+    }
+
+    if (currentRoute !== null) {
       const sep = line.indexOf(':');
       if (sep !== -1) {
         const key = line.slice(0, sep).trim();
@@ -160,7 +174,10 @@ export function loadRouteManifest(manifestOrUrl: string): RouteManifest {
       routes: urls.map((u) => {
         const parsed = new URL(u);
         return {
-          path: `${parsed.pathname}${parsed.search}`,
+          path:
+            parsed.origin === firstUrl.origin
+              ? `${parsed.pathname}${parsed.search}`
+              : parsed.toString(),
           canonical: true,
         };
       }),
@@ -190,7 +207,10 @@ export function loadRouteManifest(manifestOrUrl: string): RouteManifest {
           baseUrl: `${first.protocol}//${first.host}`,
           routes: lines.map((line) => {
             const u = new URL(line);
-            return { path: `${u.pathname}${u.search}`, canonical: true };
+            return {
+              path: u.origin === first.origin ? `${u.pathname}${u.search}` : u.toString(),
+              canonical: true,
+            };
           }),
         };
       } else {
@@ -211,12 +231,13 @@ function resolveRouteUrl(routePath: string, baseUrl?: string): URL {
 
 function extractHtmlLinks(html: string, pageUrl: URL): string[] {
   const links: string[] = [];
-  const hrefRegex = /<a\b[^>]*\bhref\s*=\s*["']([^"'#]+)["']/gi;
+  const hrefRegex = /<a\b[^<>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
   let match: RegExpExecArray | null;
   while ((match = hrefRegex.exec(html)) !== null) {
-    const rawHref = match[1]!.trim();
+    const rawHref = (match[1] ?? match[2] ?? '').trim();
     if (
       rawHref === '' ||
+      rawHref.startsWith('#') ||
       rawHref.startsWith('mailto:') ||
       rawHref.startsWith('tel:') ||
       rawHref.startsWith('javascript:')
@@ -225,6 +246,7 @@ function extractHtmlLinks(html: string, pageUrl: URL): string[] {
     }
     try {
       const resolved = new URL(rawHref, pageUrl);
+      resolved.hash = '';
       if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
         links.push(resolved.toString());
       }
@@ -350,10 +372,12 @@ export async function runRouteAudit(
         const linksToCheck: string[] = [];
         if (route.links !== undefined) {
           for (const link of route.links) {
-            linksToCheck.push(resolveRouteUrl(link, fullUrl).toString());
+            const resolvedLink = resolveRouteUrl(link, fullUrl);
+            resolvedLink.hash = '';
+            linksToCheck.push(resolvedLink.toString());
           }
         }
-        if (opts.checkLinks === true && res.text.includes('<a')) {
+        if (opts.checkLinks === true && /<a\b/i.test(res.text)) {
           linksToCheck.push(...extractHtmlLinks(res.text, resolved));
         }
 
