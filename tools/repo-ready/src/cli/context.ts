@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Command } from 'commander';
 import type { Deps } from '../core/deps.js';
@@ -27,7 +27,12 @@ export type EventBody = DistributiveOmit<
   'at' | 'sessionId' | 'mode' | 'branch' | 'commit' | 'dirty' | 'mapCommit'
 >;
 
-function resolveRealPath(target: string): string {
+const MAX_SYMLINK_HOPS = 40;
+
+function resolveRealPath(target: string, hops = 0): string {
+  if (hops >= MAX_SYMLINK_HOPS) {
+    throw new Error(`too many symlink levels while resolving ${target}`);
+  }
   const abs = resolve(target);
   const suffix: string[] = [];
   let current = abs;
@@ -38,7 +43,23 @@ function resolveRealPath(target: string): string {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        return abs;
+        throw error;
+      }
+      let isLink = false;
+      try {
+        isLink = lstatSync(current).isSymbolicLink();
+      } catch (statError) {
+        const statCode = (statError as NodeJS.ErrnoException).code;
+        if (statCode !== 'ENOENT' && statCode !== 'ENOTDIR') {
+          throw statError;
+        }
+      }
+      if (isLink) {
+        const linkTarget = readlinkSync(current);
+        const realParent = resolveRealPath(dirname(current), hops + 1);
+        const resolved = resolve(realParent, linkTarget);
+        const next = suffix.length === 0 ? resolved : join(resolved, ...suffix);
+        return resolveRealPath(next, hops + 1);
       }
       const parent = dirname(current);
       if (parent === current) {
@@ -50,9 +71,15 @@ function resolveRealPath(target: string): string {
   }
 }
 
-export function insideRoot(root: string, path: string): boolean {
-  const rel = relative(resolveRealPath(root), resolveRealPath(path));
+function isWithin(root: string, target: string): boolean {
+  const rel = relative(root, target);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+export function insideRoot(root: string, path: string): boolean {
+  return (
+    isWithin(resolve(root), resolve(path)) || isWithin(resolveRealPath(root), resolveRealPath(path))
+  );
 }
 
 async function hasHistory(deps: Deps, dir: string): Promise<boolean> {
@@ -90,6 +117,11 @@ export async function openRepo(
   const chosen = withHistory[0] ?? existingDirs[0] ?? null;
   const repo = chosen === null ? found : { ...found, key: chosen.key, dirName: chosen.dirName };
   const dir = chosen === null ? repoDir(stateRoot, repo.dirName) : chosen.dir;
+  if (insideRoot(found.root, dir)) {
+    throw new Error(
+      `the state folder ${dir} is inside the studied repository (${found.root}); set AI_TOOLS_REPO_READY_STATE_DIR or XDG_STATE_HOME to a folder outside it`,
+    );
+  }
   const otherHistories = withHistory
     .filter((entry) => entry.key !== repo.key)
     .map(({ key, dir: otherDir }) => ({ key, dir: otherDir }));

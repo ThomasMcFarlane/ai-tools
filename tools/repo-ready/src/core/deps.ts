@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { randomInt } from 'node:crypto';
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { randomBytes, randomInt } from 'node:crypto';
+import { access, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { stateDir } from './store.js';
 
 export interface GitFacts {
@@ -126,8 +126,20 @@ export function defaultDeps(): Deps {
     },
     readText: (source) => (source === '-' ? readStdin() : readFile(source, 'utf8')),
     async writeText(absPath, text) {
-      await mkdir(dirname(absPath), { recursive: true });
-      await writeFile(absPath, text, 'utf8');
+      const parent = dirname(absPath);
+      await mkdir(parent, { recursive: true });
+      const realParent = await realpath(parent);
+      const tmpPath = join(
+        realParent,
+        `.${basename(absPath)}.${randomBytes(6).toString('hex')}.tmp`,
+      );
+      try {
+        await writeFile(tmpPath, text, { encoding: 'utf8', flag: 'wx' });
+        await rename(tmpPath, join(realParent, basename(absPath)));
+      } catch (error) {
+        await unlink(tmpPath).catch(() => undefined);
+        throw error;
+      }
     },
     print: (text) => {
       process.stdout.write(`${text}\n`);

@@ -476,5 +476,24 @@ describe('status and map', () => {
       expect(await readdir(realRepo)).toEqual([]);
       expect(world.written).toEqual({});
     });
+
+    it('refuses when state/repos is a symlink pointing inside the repository', async () => {
+      const world = await makeWorld();
+      const realRepo = join(world.stateRoot, 'repo');
+      const inner = join(realRepo, 'inner');
+      const stateDir = join(world.stateRoot, 'state');
+      await mkdir(inner, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await symlink(inner, join(stateDir, 'repos'));
+      world.git.state.toplevel = realRepo;
+      world.stateRoot = stateDir;
+      for (const args of [['status'], ['map', 'set', '--file', 'map.json']]) {
+        const r = await runCli(args, world);
+        expect(r.code).toBe(2);
+        expect(r.error?.message).toMatch(/inside the studied repository/);
+      }
+      expect(await readdir(inner)).toEqual([]);
+      expect(world.written).toEqual({});
+    });
   });
 });

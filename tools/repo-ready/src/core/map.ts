@@ -278,7 +278,12 @@ export function checkUpdate(
     if (old.key && !now.key && !droppable(old)) {
       forceable.push(`Area "${old.id}" would stop being a key area, but ${why}.`);
     }
-    if (old.paths.some((p) => !now.paths.includes(p)) && matchesTracked(now) && !droppable(old)) {
+    const removedPath = old.paths.some((p) => !now.paths.includes(p)) && matchesTracked(now);
+    const addedPaths = now.paths.filter((p) => !old.paths.includes(p));
+    const expandsTracked =
+      tracked !== null &&
+      addedPaths.some((p) => tracked.some((f) => matchesAny(f, [p]) && !matchesAny(f, old.paths)));
+    if ((removedPath || expandsTracked) && !droppable(old)) {
       forceable.push(`Area "${old.id}" would change its paths, but ${why}.`);
     }
     if (ctx.comparable && now.revision > old.revision) {
