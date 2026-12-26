@@ -108,6 +108,21 @@ describe('realGit', () => {
     ]);
   });
 
+  it('reads committed files from HEAD rather than staged index changes', async () => {
+    const staged = 'staged-only.txt';
+    await writeFile(join(dir, staged), 'staged\n');
+    git('add', staged);
+    git('rm', '--cached', '-q', 'moved.txt');
+    try {
+      const files = await g.trackedFiles(dir);
+      expect(files).toContain('moved.txt');
+      expect(files).not.toContain(staged);
+    } finally {
+      git('reset', '-q', 'HEAD', '--', 'moved.txt', staged);
+      await rm(join(dir, staged), { force: true });
+    }
+  });
+
   it('ignores GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE from the environment', async () => {
     const names = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'] as const;
     const kept = names.map((name) => [name, process.env[name]] as const);

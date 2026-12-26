@@ -222,6 +222,9 @@ async function statusCommand(deps: Deps, command: Command): Promise<void> {
     ['Dirty', repo.dirty ? 'yes' : 'no'],
     ['State folder', ctx.dir],
   ]);
+  const otherText = ctx.otherHistories.map(
+    (entry) => `Other history found under ${entry.key} (${entry.dir})`,
+  );
   const map = await readMap(ctx.dir);
   if (map === null) {
     emit(
@@ -229,13 +232,14 @@ async function statusCommand(deps: Deps, command: Command): Promise<void> {
       {
         repo: repoPart,
         stateDir: ctx.dir,
+        otherHistories: ctx.otherHistories,
         map: null,
         areas: [],
         verdict: null,
         openSession: null,
         lastSession: null,
       },
-      () => repoText,
+      () => [repoText, ...otherText].join('\n'),
     );
     await requireMap(ctx);
     return;
@@ -250,6 +254,7 @@ async function statusCommand(deps: Deps, command: Command): Promise<void> {
   const data = {
     repo: repoPart,
     stateDir: ctx.dir,
+    otherHistories: ctx.otherHistories,
     map: { ...mapSummary(map), behind },
     areas: model.areas,
     verdict: model.verdict,
@@ -259,6 +264,7 @@ async function statusCommand(deps: Deps, command: Command): Promise<void> {
   emit(ctx, data, () =>
     [
       repoText,
+      ...otherText,
       '',
       `Map set ${map.setAt} at ${map.commit ?? 'no commit'}, ${map.areas.length} areas${behind ? ' (behind the repository)' : ''}`,
       '',

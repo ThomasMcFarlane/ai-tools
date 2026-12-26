@@ -88,7 +88,10 @@ export function realGit(): GitFacts {
       return lines(await git(root, ['diff', '--name-only', '--no-renames', '-z', from, to]), '\0');
     },
     async trackedFiles(root) {
-      return lines(await git(root, ['ls-files', '-z']), '\0');
+      if ((await head(root)) === null) {
+        return [];
+      }
+      return lines(await git(root, ['ls-tree', '-r', '--name-only', '-z', 'HEAD']), '\0');
     },
   };
 }
