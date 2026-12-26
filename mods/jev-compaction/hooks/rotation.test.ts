@@ -642,6 +642,62 @@ test('stream-json: rows changed before the end and a row added: the hook builds 
   expect(appliedLines(b).length).toBe(1)
 })
 
+const runRotationTurns = async ($: any) => {
+  await command($, 'rotate')
+  await $.turn.complete(reply())
+  await $.tool.call(fields() as never)
+  await $.turn.complete(reply())
+}
+
+test('stream-json: rows changed before the end into the 4000-4096 cap band fall back to the built-in summary instead of skipping inside /compact', async ($, on) => {
+  const editedIntoCapBand = (m: Message[]) => [
+    { ...m[0]!, text: `${m[0]!.text} (edited)` },
+    ...m.slice(1),
+    ...Array.from({ length: 4050 - m.length }, (_, i): Message => ({ role: 'assistant', text: `extra ${i}`, toolUses: [] })),
+  ]
+  const b = await boot($, on, { headless: true, hookMessages: editedIntoCapBand })
+  await runRotationTurns($)
+  expect(b.commandRuns.count).toBe(1)
+  expect(b.builds.count).toBe(1)
+  expect(b.compactCalls.length).toBe(1)
+  const result = b.results[0]!
+  expect(result.skip).toBeUndefined()
+  expect(result.messages).toEqual([{ role: 'user', text: 'BUILTIN SUMMARY', toolUses: [] }])
+  expect(rotatedToasts(b)).toEqual([])
+  expect(appliedLines(b)).toEqual([])
+  const fallbacks = b.logs.filter((l) => l.startsWith('t3.compaction/v1 ')).map((l) => JSON.parse(l.slice('t3.compaction/v1 '.length)))
+  expect(fallbacks).toEqual([
+    {
+      v: 1,
+      details: {
+        trigger: { kind: 'plugin', name: 'jev-compaction' },
+        outcome: 'fallback',
+        reason: 'rotation skipped, transcript at the 4096-message cap (4050 messages), its first message is not known',
+      },
+    },
+  ])
+  expect(b.toasts.some((t) => t.includes('built-in summary: rotation skipped'))).toBe(true)
+  const rotState = state['jev-compaction/rotation'] as { rotatedAt?: number; retryAt?: number; turns: number }
+  expect(rotState.rotatedAt).toBeUndefined()
+  expect(rotState.retryAt).toBe(rotState.turns + 20)
+})
+
+test('stream-json: rows changed before the end at exactly 4096 messages fall back to the built-in summary instead of skipping inside /compact', async ($, on) => {
+  const editedTo4096 = (m: Message[]) => [
+    { ...m[0]!, text: `${m[0]!.text} (edited)` },
+    ...m.slice(1),
+    ...Array.from({ length: 4096 - m.length }, (_, i): Message => ({ role: 'assistant', text: `extra ${i}`, toolUses: [] })),
+  ]
+  const b = await boot($, on, { headless: true, hookMessages: editedTo4096 })
+  await runRotationTurns($)
+  expect(b.commandRuns.count).toBe(1)
+  expect(b.compactCalls.length).toBe(1)
+  expect(b.results[0]!.skip).toBeUndefined()
+  expect(b.results[0]!.messages).toEqual([{ role: 'user', text: 'BUILTIN SUMMARY', toolUses: [] }])
+  expect(appliedLines(b)).toEqual([])
+  expect(rotatedToasts(b)).toEqual([])
+})
+
 test('stream-json: appended rows follow kept messages that carry the engine handles of the hook list', async ($, on) => {
   const b = await boot($, on, { headless: true, hookMessages: (m) => [...m.map((x) => ({ ...x, handle: `e-${x.handle}` })), { role: 'user', text: 'one more', toolUses: [] }] })
   await rotateTurns($, 'rotate', b)
