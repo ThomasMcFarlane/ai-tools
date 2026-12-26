@@ -100,8 +100,8 @@ describe('status and wait --run CLI output', () => {
   const mixedSnapshot = snapshot(
     1,
     [
-      fakeRun(45865331004, 'completed', 'success', { name: 'CI' }),
-      fakeRun(45865331092, 'completed', 'failure', {
+      fakeRun(1001, 'completed', 'success', { name: 'CI' }),
+      fakeRun(1002, 'completed', 'failure', {
         name: 'Release',
         jobs: [
           {
@@ -139,7 +139,7 @@ describe('status and wait --run CLI output', () => {
       '--repo',
       REPO,
       '--run',
-      '45865331004',
+      '1001',
       '--events-url',
       'http://relay.invalid',
       '--json',
@@ -148,16 +148,14 @@ describe('status and wait --run CLI output', () => {
     expect(process.exitCode ?? 0).toBe(0);
     const parsed = JSON.parse(out.join('')) as Record<string, unknown>;
     expect(parsed).toMatchObject({
-      target: { kind: 'run', runId: 45865331004 },
+      target: { kind: 'run', runId: 1001 },
       state: 'success',
       checks: [],
       failedRuns: [],
       failedSteps: [],
       failedChecks: [],
     });
-    expect((parsed['runs'] as { databaseId: number }[]).map((r) => r.databaseId)).toEqual([
-      45865331004,
-    ]);
+    expect((parsed['runs'] as { databaseId: number }[]).map((r) => r.databaseId)).toEqual([1001]);
   });
 
   it('wait --run --json returns only the named run and exits 0 despite a failed sibling run', async () => {
@@ -172,7 +170,7 @@ describe('status and wait --run CLI output', () => {
       '--repo',
       REPO,
       '--run',
-      '45865331004',
+      '1001',
       '--events-url',
       'http://relay.invalid',
       '--json',
@@ -185,9 +183,7 @@ describe('status and wait --run CLI output', () => {
       runsCount: 1,
       checksCount: 0,
     });
-    expect((parsed['runs'] as { databaseId: number }[]).map((r) => r.databaseId)).toEqual([
-      45865331004,
-    ]);
+    expect((parsed['runs'] as { databaseId: number }[]).map((r) => r.databaseId)).toEqual([1001]);
     expect(parsed['failedSteps']).toBeUndefined();
     expect(parsed['failedRuns']).toBeUndefined();
     expect(parsed['failedChecks']).toBeUndefined();
@@ -205,7 +201,7 @@ describe('status and wait --run CLI output', () => {
       '--repo',
       REPO,
       '--run',
-      '45865331092',
+      '1002',
       '--events-url',
       'http://relay.invalid',
       '--json',
@@ -219,7 +215,7 @@ describe('status and wait --run CLI output', () => {
       checksCount: 0,
       failedSteps: [
         {
-          runId: 45865331092,
+          runId: 1002,
           workflowName: 'Release',
           jobName: 'publish',
           stepName: 'Deploy',
@@ -228,8 +224,6 @@ describe('status and wait --run CLI output', () => {
       ],
       failedChecks: [],
     });
-    expect((parsed['runs'] as { databaseId: number }[]).map((r) => r.databaseId)).toEqual([
-      45865331092,
-    ]);
+    expect((parsed['runs'] as { databaseId: number }[]).map((r) => r.databaseId)).toEqual([1002]);
   });
 });

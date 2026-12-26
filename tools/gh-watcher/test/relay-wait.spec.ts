@@ -362,8 +362,8 @@ describe('run-scoped status, wait and follow', () => {
   for (const source of ['webhook', 'relay-poll'] as const) {
     it(`scopes status --run to only the named run (${source})`, async () => {
       const { clock } = setup();
-      const targetRun = run(45865331004, 'completed', 'success', { name: 'CI' });
-      const siblingRun = run(45865331092, 'completed', 'failure', {
+      const targetRun = run(1001, 'completed', 'success', { name: 'CI' });
+      const siblingRun = run(1002, 'completed', 'failure', {
         name: 'Release',
         jobs: [failedJob('publish', 'Upload artifact')],
       });
@@ -371,13 +371,13 @@ describe('run-scoped status, wait and follow', () => {
         snapshot(1, [targetRun, siblingRun], { source, ...externalChecks }),
       ]);
       const report = await readStatus(
-        { ...options, target: { kind: 'run', runId: 45865331004 } },
+        { ...options, target: { kind: 'run', runId: 1001 } },
         { fetchFn: relay.fetchFn, now: clock.now, sleep: clock.sleep },
       );
-      expect(report.target).toEqual({ kind: 'run', runId: 45865331004 });
+      expect(report.target).toEqual({ kind: 'run', runId: 1001 });
       expect(report.state).toBe('success');
       expect(report.relaySource).toBe(source);
-      expect(report.runs.map((r) => r.databaseId)).toEqual([45865331004]);
+      expect(report.runs.map((r) => r.databaseId)).toEqual([1001]);
       expect(report.checks).toEqual([]);
       expect(report.failedRuns).toEqual([]);
       expect(report.failedSteps).toEqual([]);
@@ -386,23 +386,23 @@ describe('run-scoped status, wait and follow', () => {
 
     it(`scopes wait --run to only the named run and ignores failing sibling runs and commit checks (${source})`, async () => {
       const { clock } = setup();
-      const siblingRun = run(45865331092, 'completed', 'failure', {
+      const siblingRun = run(1002, 'completed', 'failure', {
         name: 'Release',
         jobs: [failedJob('publish', 'Upload artifact')],
       });
       const relay = fakeRelay([
-        snapshot(1, [run(45865331004, 'in_progress', null, { name: 'CI' }), siblingRun], {
+        snapshot(1, [run(1001, 'in_progress', null, { name: 'CI' }), siblingRun], {
           source,
           ...externalChecks,
         }),
-        snapshot(2, [run(45865331004, 'completed', 'success', { name: 'CI' }), siblingRun], {
+        snapshot(2, [run(1001, 'completed', 'success', { name: 'CI' }), siblingRun], {
           source,
           ...externalChecks,
         }),
       ]);
       const pending: string[] = [];
       const result = await waitForTerminal(
-        { ...options, target: { kind: 'run', runId: 45865331004 } },
+        { ...options, target: { kind: 'run', runId: 1001 } },
         {
           fetchFn: relay.fetchFn,
           now: clock.now,
@@ -419,7 +419,7 @@ describe('run-scoped status, wait and follow', () => {
       expect(pending).toEqual(['pending']);
       expect(result.report.state).toBe('success');
       expect(result.report.relaySource).toBe(source);
-      expect(result.report.runs.map((r) => r.databaseId)).toEqual([45865331004]);
+      expect(result.report.runs.map((r) => r.databaseId)).toEqual([1001]);
       expect(result.report.checks).toEqual([]);
       expect(result.report.failedRuns).toEqual([]);
       expect(result.report.failedSteps).toEqual([]);
@@ -525,6 +525,7 @@ describe('run-scoped status, wait and follow', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]?.state).toBe('success');
     expect(lines[0]?.runs.map((r) => r.databaseId)).toEqual([201]);
+    expect(lines[0]?.runs[0]?.jobs.map((j) => j.name)).toEqual(['test']);
     expect(lines[0]?.checks).toEqual([]);
     expect(lines[0]?.failedRuns).toEqual([]);
     expect(lines[0]?.failedSteps).toEqual([]);
