@@ -614,7 +614,7 @@ async function settle(
 // or hands over to the host's summary. Cleared when the hook has read it, or when the command ends.
 let prepared: { decision: Decision; messages: Message[] } | undefined
 // The rotation built and verified before `/compact` ran, with the transcript it was built on.
-let preparedRotation: { messages: Message[]; result: SessionCompactResult; used: boolean } | undefined
+let preparedRotation: { messages: Message[]; result: SessionCompactResult; used: boolean; fallback?: unknown } | undefined
 
 /**
  * The list the host gives the next `/compact`. `rows`: no compaction was seen, so the rows are the list. `sliced`: from the output of the
@@ -645,7 +645,9 @@ async function onCompact($: EngineInterface, e: SessionCompactInput, next: Next<
 }
 
 async function judgeCompact($: EngineInterface, e: SessionCompactInput, next: Next<'session.compact'>) {
-  // The rotation's own compaction, and no other: it applies or skips, and never falls through to the built-in summary.
+  // The rotation's own compaction, and no other: in interactive sessions it applies or skips and never falls through to the built-in
+  // summary. In a stream-json `/compact` command (`preparedRotation` is set), a rebuild that would skip falls back to the host's own summary
+  // so `/compact` never prints "Not compacted" and answers whatever started the turn.
   if (rotating && e.agentId === undefined && e.trigger !== 'precompute') {
     if (Array.isArray(e.messages)) {
       // Built and judged before the command ran (see rotationTurn): the same transcript gets the same answer, once.
@@ -665,6 +667,24 @@ async function judgeCompact($: EngineInterface, e: SessionCompactInput, next: Ne
         p.used = true
         const list = e.messages as Message[]
         return { ...p.result, messages: [...withHandles(p.result.messages as Message[], p.messages, list), ...list.slice(p.messages.length)] }
+      }
+      // Rows before the end changed (or the list shortened): rebuild on the host's list. Inside a stream-json `/compact` command
+      // (`p` is set), a skip would print "Not compacted", so hand over to the host's own summary instead.
+      if (p) {
+        const rebuilt = await buildRotationResult($, e, rotating.dry)
+        if (!rebuilt.result.skip) {
+          await rebuilt.report()
+          return rebuilt.result
+        }
+        const reason = rebuilt.result.skip.replace(/^jev-compaction:\s*/, '')
+        $.ui.log(`jev-compaction: rotation rebuild skipped inside /compact (${reason}); the host's own summary runs`)
+        notify($, `built-in summary: ${reason}`)
+        track($, (c) => bumpCount(c.deferred, 'rotation_skipped'))
+        await bump($, { fallbacks: 1 }).catch(() => undefined)
+        await reportToT3($, { v: 1, details: { trigger: PLUGIN_TRIGGER, outcome: 'fallback', reason } })
+        const out = await next(e)
+        p.fallback = out
+        return out
       }
       return onRotate($, e, rotating.dry)
     }
@@ -1236,6 +1256,7 @@ async function rotationTurn($: EngineInterface, tokens: number | undefined): Pro
       const dry = rot.phase.dry
       rotating = { dry }
       let result: SessionCompactResult | undefined
+      let fellBack = false
       try {
         interactive ??= (await $.state.get(INTERACTIVE)).value ?? false
         if (interactive) result = await compactBetweenTurns($)
@@ -1255,9 +1276,10 @@ async function rotationTurn($: EngineInterface, tokens: number | undefined): Pro
               await built.report()
               result = built.result
             } else {
-              const prepared = { messages, result: built.result, used: false }
+              const prepared: { messages: Message[]; result: SessionCompactResult; used: boolean; fallback?: unknown } = { messages, result: built.result, used: false }
               preparedRotation = prepared
               result = await compactBetweenTurns($)
+              fellBack = result !== undefined && result === prepared.fallback
               // Said only now: the command ran and the hook answered with this very result. A hook that built its own (the transcript
               // changed) has reported it already, and a command that failed reports nothing.
               if (prepared.used && result && !result.skip) await built.report()
@@ -1270,7 +1292,7 @@ async function rotationTurn($: EngineInterface, tokens: number | undefined): Pro
         rotating = undefined
         preparedRotation = undefined
       }
-      const applied = result !== undefined && !result.skip
+      const applied = result !== undefined && !result.skip && !fellBack
       if (applied) {
         Object.assign(rot, { rotatedAt: await $.clock.now(), highTurns: 0, retryAt: undefined })
         // Scores of the dropped rows are no use any more.

@@ -47,7 +47,7 @@ const fields = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 })
 
-type Setup = { headless?: boolean; commandFails?: boolean; hookMessages?: (messages: Message[]) => Message[]; env?: Record<string, string>; agents?: { id: string; description: string; status: string; type: string }[]; dropWrites?: RegExp; now?: number; grepEnd?: { code: number | null; signal: string | null } }
+type Setup = { headless?: boolean; commandFails?: boolean; beforeCompact?: (messages: Message[]) => Promise<void>; hookMessages?: (messages: Message[]) => Message[]; env?: Record<string, string>; agents?: { id: string; description: string; status: string; type: string }[]; dropWrites?: RegExp; now?: number; grepEnd?: { code: number | null; signal: string | null } }
 
 async function boot($: any, on: any, setup: Setup = {}) {
   const files: Record<string, string> = {}
@@ -125,6 +125,7 @@ async function boot($: any, on: any, setup: Setup = {}) {
   on('command.run', { command: 'compact' }, async () => {
     commandRuns.count++
     if (setup.commandFails) throw new Error('the host could not run /compact')
+    if (setup.beforeCompact) await setup.beforeCompact(messages)
     results.push((await $.session.compact({ trigger: 'manual', messages: setup.hookMessages ? setup.hookMessages(messages) : messages } as never)) as never)
     return {}
   })
@@ -640,6 +641,89 @@ test('stream-json: rows changed before the end and a row added: the hook builds 
   expect(b.commandRuns.count).toBe(1)
   expect(b.builds.count).toBe(2)
   expect(appliedLines(b).length).toBe(1)
+})
+
+const runRotationTurns = async ($: any) => {
+  await command($, 'rotate')
+  await $.turn.complete(reply())
+  await $.tool.call(fields() as never)
+  await $.turn.complete(reply())
+}
+
+test('stream-json: rows changed before the end into the 4000-4096 cap band fall back to the built-in summary instead of skipping inside /compact', async ($, on) => {
+  const editedIntoCapBand = (m: Message[]) => [
+    { ...m[0]!, text: `${m[0]!.text} (edited)` },
+    ...m.slice(1),
+    ...Array.from({ length: 4050 - m.length }, (_, i): Message => ({ role: 'assistant', text: `extra ${i}`, toolUses: [] })),
+  ]
+  const b = await boot($, on, { headless: true, hookMessages: editedIntoCapBand })
+  await runRotationTurns($)
+  expect(b.commandRuns.count).toBe(1)
+  expect(b.builds.count).toBe(1)
+  expect(b.compactCalls.length).toBe(1)
+  const result = b.results[0]!
+  expect(result.skip).toBeUndefined()
+  expect(result.messages).toEqual([{ role: 'user', text: 'BUILTIN SUMMARY', toolUses: [] }])
+  expect(rotatedToasts(b)).toEqual([])
+  expect(appliedLines(b)).toEqual([])
+  const fallbacks = b.logs.filter((l) => l.startsWith('t3.compaction/v1 ')).map((l) => JSON.parse(l.slice('t3.compaction/v1 '.length)))
+  expect(fallbacks).toEqual([
+    {
+      v: 1,
+      details: {
+        trigger: { kind: 'plugin', name: 'jev-compaction' },
+        outcome: 'fallback',
+        reason: 'rotation skipped, transcript at the 4096-message cap (4050 messages), its first message is not known',
+      },
+    },
+  ])
+  expect(b.toasts.some((t) => t.includes('built-in summary: rotation skipped'))).toBe(true)
+  const rotState = state['jev-compaction/rotation'] as { rotatedAt?: number; retryAt?: number; turns: number }
+  expect(rotState.rotatedAt).toBeUndefined()
+  expect(rotState.retryAt).toBe(rotState.turns + 20)
+})
+
+test('stream-json: an auto compaction hitting the cap-band fallback before /compact applies does not mark the rotation as failed', async ($, on) => {
+  const editedIntoCapBand = (m: Message[]) => [
+    { ...m[0]!, text: `${m[0]!.text} (edited)` },
+    ...m.slice(1),
+    ...Array.from({ length: 4050 - m.length }, (_, i): Message => ({ role: 'assistant', text: `extra ${i}`, toolUses: [] })),
+  ]
+  let autoResult: { messages?: Message[]; skip?: string } | undefined
+  const b = await boot($, on, {
+    headless: true,
+    beforeCompact: async (m) => {
+      autoResult = (await $.session.compact({ trigger: 'auto', messages: editedIntoCapBand(m) } as never)) as never
+    },
+  })
+  await runRotationTurns($)
+  expect(autoResult?.skip).toBeUndefined()
+  expect(autoResult?.messages).toEqual([{ role: 'user', text: 'BUILTIN SUMMARY', toolUses: [] }])
+  expect(b.commandRuns.count).toBe(1)
+  expect(b.builds.count).toBe(2)
+  expect(b.compactCalls.length).toBe(1)
+  const result = b.results[0]!
+  expect(result.skip).toBeUndefined()
+  expect(result.messages).not.toEqual([{ role: 'user', text: 'BUILTIN SUMMARY', toolUses: [] }])
+  const rotState = state['jev-compaction/rotation'] as { rotatedAt?: number; retryAt?: number; turns: number }
+  expect(rotState.rotatedAt).toBe(b.clock.now())
+  expect(rotState.retryAt).toBeUndefined()
+})
+
+test('stream-json: rows changed before the end at exactly 4096 messages fall back to the built-in summary instead of skipping inside /compact', async ($, on) => {
+  const editedTo4096 = (m: Message[]) => [
+    { ...m[0]!, text: `${m[0]!.text} (edited)` },
+    ...m.slice(1),
+    ...Array.from({ length: 4096 - m.length }, (_, i): Message => ({ role: 'assistant', text: `extra ${i}`, toolUses: [] })),
+  ]
+  const b = await boot($, on, { headless: true, hookMessages: editedTo4096 })
+  await runRotationTurns($)
+  expect(b.commandRuns.count).toBe(1)
+  expect(b.compactCalls.length).toBe(1)
+  expect(b.results[0]!.skip).toBeUndefined()
+  expect(b.results[0]!.messages).toEqual([{ role: 'user', text: 'BUILTIN SUMMARY', toolUses: [] }])
+  expect(appliedLines(b)).toEqual([])
+  expect(rotatedToasts(b)).toEqual([])
 })
 
 test('stream-json: appended rows follow kept messages that carry the engine handles of the hook list', async ($, on) => {
