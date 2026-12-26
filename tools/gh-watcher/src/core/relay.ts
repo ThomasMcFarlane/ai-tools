@@ -663,8 +663,18 @@ export function snapshotToReport(
   snapshot: StatusResponse,
   now: () => Date = () => new Date(),
 ): CheckReport {
-  const runs = latestPerWorkflow(snapshot.runs.map((run) => toRun(run)));
-  const checks = [...toCheckRuns(snapshot.check_runs), ...toStatuses(snapshot.statuses)];
+  const sourceRuns =
+    target.kind === 'run'
+      ? snapshot.runs.filter((run) => Number(run.id) === target.runId)
+      : snapshot.runs;
+  const runs =
+    target.kind === 'run'
+      ? sourceRuns.map((run) => toRun(run))
+      : latestPerWorkflow(sourceRuns.map((run) => toRun(run)));
+  const checks =
+    target.kind === 'run'
+      ? []
+      : [...toCheckRuns(snapshot.check_runs), ...toStatuses(snapshot.statuses)];
   let state = aggregateState(runs, checks);
   // A first fetch not done, or stale data, is never final: keep waiting, never report success.
   if (
@@ -681,7 +691,7 @@ export function snapshotToReport(
     runs,
     checks,
     failedRuns: state === 'failure' ? failedRunsOf(runs) : [],
-    failedSteps: state === 'failure' ? failedStepsOf(snapshot.runs, runs) : [],
+    failedSteps: state === 'failure' ? failedStepsOf(sourceRuns, runs) : [],
     failedChecks: state === 'failure' ? failedChecksOf(checks) : [],
     checkedAt: snapshot.fetched_at ?? now().toISOString(),
     source: 'relay',
