@@ -10,6 +10,7 @@ import {
   failedChecksOf,
   failedRunsOf,
   isFailureish,
+  latestPerRun,
   latestPerWorkflow,
   SUCCESS_CONCLUSIONS,
 } from './check-state.js';
@@ -607,6 +608,24 @@ function toStatuses(items: RelayCommitStatus[]): ExternalCheck[] {
   return [...latest.values()].map((entry) => entry.check);
 }
 
+function findRunSource(runs: RelayRun[], info: GhRunInfo): RelayRun | undefined {
+  const matching = runs.filter((run) => Number(run.id) === info.databaseId);
+  if (matching.length === 0) {
+    return undefined;
+  }
+  if (info.attempt !== undefined) {
+    const exact = matching.find(
+      (run) => run.run_attempt !== undefined && Number(run.run_attempt) === info.attempt,
+    );
+    if (exact !== undefined) {
+      return exact;
+    }
+  }
+  return matching.reduce((best, run) =>
+    Number(run.run_attempt ?? 0) > Number(best.run_attempt ?? 0) ? run : best,
+  );
+}
+
 /** Failed steps from the jobs the relay includes for every failed run. */
 function failedStepsOf(runs: RelayRun[], infos: GhRunInfo[]): FailedStep[] {
   const failures: FailedStep[] = [];
@@ -614,7 +633,7 @@ function failedStepsOf(runs: RelayRun[], infos: GhRunInfo[]): FailedStep[] {
     if (!isFailureish(info.conclusion)) {
       continue;
     }
-    const source = runs.find((run) => Number(run.id) === info.databaseId);
+    const source = findRunSource(runs, info);
     for (const job of asArray(source?.jobs).map((raw) => toJob(raw as RelayRunJob))) {
       if (!isFailureish(job.conclusion)) {
         continue;
@@ -646,12 +665,21 @@ function failedStepsOf(runs: RelayRun[], infos: GhRunInfo[]): FailedStep[] {
 
 /** Jobs of each run in the snapshot, by run id (empty list when the relay sent none). */
 export function jobsByRun(snapshot: StatusResponse): Map<number, GhJobInfo[]> {
-  const map = new Map<number, GhJobInfo[]>();
+  const best = new Map<number, { attempt: number; jobs: GhJobInfo[] }>();
   for (const run of snapshot.runs) {
-    map.set(
-      Number(run.id),
-      asArray(run.jobs).map((raw) => toJob(raw as RelayRunJob)),
-    );
+    const id = Number(run.id);
+    const attempt = run.run_attempt !== undefined ? Number(run.run_attempt) : 0;
+    const current = best.get(id);
+    if (current === undefined || attempt >= current.attempt) {
+      best.set(id, {
+        attempt,
+        jobs: asArray(run.jobs).map((raw) => toJob(raw as RelayRunJob)),
+      });
+    }
+  }
+  const map = new Map<number, GhJobInfo[]>();
+  for (const [id, entry] of best) {
+    map.set(id, entry.jobs);
   }
   return map;
 }
@@ -669,7 +697,7 @@ export function snapshotToReport(
       : snapshot.runs;
   const runs =
     target.kind === 'run'
-      ? sourceRuns.map((run) => toRun(run))
+      ? latestPerRun(sourceRuns.map((run) => toRun(run)))
       : latestPerWorkflow(sourceRuns.map((run) => toRun(run)));
   const checks =
     target.kind === 'run'

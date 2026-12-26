@@ -70,6 +70,16 @@ describe('runsKey', () => {
     expect(runsKey(before)).not.toBe(runsKey(after));
   });
 
+  it('changes when attempt increments for the same databaseId', () => {
+    const first = [run({ databaseId: 1001, attempt: 1 })];
+    const missing = [run({ databaseId: 1001 })];
+    const second = [run({ databaseId: 1001, attempt: 2 })];
+    expect(runsKey(first)).toBe('1001');
+    expect(runsKey(missing)).toBe('1001');
+    expect(runsKey(second)).toBe('1001#2');
+    expect(runsKey(first)).not.toBe(runsKey(second));
+  });
+
   it('is empty for no runs', () => {
     expect(runsKey([])).toBe('');
   });
