@@ -1,7 +1,8 @@
-import { readdir } from 'node:fs/promises';
+import { mkdir, readdir, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { appendEvent } from '../src/core/store.js';
+import { dirNameFor } from '../src/core/identity.js';
+import { appendEvent, repoDir } from '../src/core/store.js';
 import {
   defaultFiles,
   holdLevel,
@@ -211,6 +212,33 @@ describe('status and map', () => {
     expect(await verdictKind(world)).toBe('not_yet_ready');
   });
 
+  it('refuses to move a failing key area onto an active folder, so it cannot then be dropped', async () => {
+    const world = await makeWorld({
+      files: {
+        ...defaultFiles(),
+        'a-onto-b.json': mapJson((areas) =>
+          areas.map((a) => (a.id === 'a' ? { ...a, paths: ['src/b/**'] } : a)),
+        ),
+      },
+    });
+    await runCli(['map', 'set', '--file', 'map.json'], world);
+    const log = new LogBuilder();
+    log.session();
+    log.q('a', 'read', 0);
+    log.q('a', 'read', 1);
+    log.q('b', 'read', 4);
+    log.q('b', 'read', 4);
+    log.endSession();
+    await seed(world, log);
+    expect(await verdictKind(world)).toBe('not_yet_ready');
+
+    const refused = await runCli(['map', 'set', '--file', 'a-onto-b.json'], world);
+    expect(refused.code).toBe(2);
+    expect(refused.error?.message).toContain('"a"');
+    expect(refused.error?.message).toContain('change its paths');
+    expect(await verdictKind(world)).toBe('not_yet_ready');
+  });
+
   it('refuses a first map whose area matches no tracked file, unless forced with a reason', async () => {
     const world = await makeWorld({
       files: {
@@ -365,6 +393,59 @@ describe('status and map', () => {
       });
     });
 
+    it('ignores an empty higher-priority state folder and keeps using the older history', async () => {
+      const world = await makeWorld({
+        git: { head: null, branch: null, rootCommit: null, origin: null, commits: [] },
+      });
+      await runCli(['map', 'set', '--file', 'map.json'], world);
+      Object.assign(world.git.state, {
+        head: 'c1',
+        branch: 'main',
+        rootCommit: 'r0',
+        origin: 'git@github.com:octo-org/hello-world.git',
+        commits: ['c1'],
+      });
+      await mkdir(repoDir(world.stateRoot, dirNameFor('github.com/octo-org/hello-world')), {
+        recursive: true,
+      });
+      expect(await statusKey(world)).toEqual({ code: 0, key: 'path:/w' });
+    });
+
+    it('reports an older-key history when a higher-priority checkout has its own history', async () => {
+      const world = await makeWorld({
+        git: { head: null, branch: null, rootCommit: null, origin: null, commits: [] },
+      });
+      await runCli(['map', 'set', '--file', 'map.json'], world);
+      const oldDir = repoDir(world.stateRoot, dirNameFor('path:/w'));
+
+      Object.assign(world.git.state, {
+        head: 'c1',
+        branch: 'main',
+        rootCommit: 'r0',
+        origin: 'git@github.com:octo-org/hello-world.git',
+        commits: ['c1'],
+      });
+      const originDir = repoDir(world.stateRoot, dirNameFor('github.com/octo-org/hello-world'));
+      await mkdir(originDir, { recursive: true });
+      await appendEvent(originDir, {
+        type: 'session_start',
+        at: '2026-01-02T00:00:00.000Z',
+        sessionId: 's1',
+        mode: 'learn',
+        branch: 'main',
+        commit: 'c1',
+        dirty: false,
+        mapCommit: null,
+      });
+
+      const r = await runCli(['status', '--json'], world);
+      expect(r.json()).toMatchObject({
+        repo: { key: 'github.com/octo-org/hello-world' },
+        otherHistories: [{ key: 'path:/w', dir: oldDir }],
+      });
+      expect((await runCli(['status'], world)).out).toContain('path:/w');
+    });
+
     it('refuses a state folder inside the studied repository and writes nothing', async () => {
       const world = await makeWorld();
       const root = world.stateRoot;
@@ -376,6 +457,42 @@ describe('status and map', () => {
         expect(r.error?.message).toMatch(/inside the studied repository/);
       }
       expect(await readdir(root)).toEqual([]);
+      expect(world.written).toEqual({});
+    });
+
+    it('refuses a state folder that reaches inside the repository through a symlink', async () => {
+      const world = await makeWorld();
+      const realRepo = join(world.stateRoot, 'repo');
+      const link = join(world.stateRoot, 'link-to-repo');
+      await mkdir(realRepo, { recursive: true });
+      await symlink(realRepo, link);
+      world.git.state.toplevel = realRepo;
+      world.stateRoot = join(link, 'state');
+      for (const args of [['status'], ['map', 'set', '--file', 'map.json']]) {
+        const r = await runCli(args, world);
+        expect(r.code).toBe(2);
+        expect(r.error?.message).toMatch(/inside the studied repository/);
+      }
+      expect(await readdir(realRepo)).toEqual([]);
+      expect(world.written).toEqual({});
+    });
+
+    it('refuses when state/repos is a symlink pointing inside the repository', async () => {
+      const world = await makeWorld();
+      const realRepo = join(world.stateRoot, 'repo');
+      const inner = join(realRepo, 'inner');
+      const stateDir = join(world.stateRoot, 'state');
+      await mkdir(inner, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      await symlink(inner, join(stateDir, 'repos'));
+      world.git.state.toplevel = realRepo;
+      world.stateRoot = stateDir;
+      for (const args of [['status'], ['map', 'set', '--file', 'map.json']]) {
+        const r = await runCli(args, world);
+        expect(r.code).toBe(2);
+        expect(r.error?.message).toMatch(/inside the studied repository/);
+      }
+      expect(await readdir(inner)).toEqual([]);
       expect(world.written).toEqual({});
     });
   });

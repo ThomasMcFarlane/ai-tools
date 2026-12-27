@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -243,6 +243,117 @@ describe('read commands', () => {
     const ok = await runCli(['report', '--out', '/elsewhere/..report.html'], world);
     expect(ok.code).toBe(0);
     expect(Object.keys(world.written ?? {})).toEqual(['/elsewhere/..report.html']);
+  });
+
+  it('report --out refuses an outward symlink inside the repo and leaves its target intact', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-outward-'));
+    try {
+      const repoDir = join(base, 'repo');
+      const victim = join(base, 'victim.txt');
+      const link = join(repoDir, 'report.html');
+      await mkdir(repoDir, { recursive: true });
+      await writeFile(victim, 'original', 'utf8');
+      await symlink(join('..', 'victim.txt'), link);
+      const world = await worldWithMap();
+      world.git.state.toplevel = repoDir;
+      const r = await runCli(['report', '--format', 'html', '--out', link], world);
+      expect(r.code).toBe(2);
+      expect(r.error?.message).toContain('must not be written into the studied repository');
+      expect(await readFile(victim, 'utf8')).toBe('original');
+      expect(Object.keys(world.written ?? {})).toEqual([]);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('report --out refuses a dangling symlink pointing inside the repo', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-dangling-'));
+    try {
+      const repoDir = join(base, 'repo');
+      const outDir = join(base, 'out');
+      const leaked = join(repoDir, 'leaked.html');
+      const link = join(outDir, 'r.html');
+      await mkdir(repoDir, { recursive: true });
+      await mkdir(outDir, { recursive: true });
+      await symlink(leaked, link);
+      const world = await worldWithMap();
+      world.git.state.toplevel = repoDir;
+      const r = await runCli(['report', '--format', 'html', '--out', link], world);
+      expect(r.code).toBe(2);
+      expect(r.error?.message).toContain('must not be written into the studied repository');
+      await expect(readFile(leaked, 'utf8')).rejects.toThrow();
+      expect(Object.keys(world.written ?? {})).toEqual([]);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('report --out refuses a dangling symlink loop', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-loop-'));
+    try {
+      const repoDir = join(base, 'repo');
+      const a = join(base, 'a.html');
+      const b = join(base, 'b.html');
+      await mkdir(repoDir, { recursive: true });
+      await symlink(b, a);
+      await symlink(a, b);
+      const world = await worldWithMap();
+      world.git.state.toplevel = repoDir;
+      const r = await runCli(['report', '--format', 'html', '--out', a], world);
+      expect(r.code).toBe(2);
+      expect(r.error?.message).toMatch(/too many (symbolic links|symlink levels)/i);
+      expect(Object.keys(world.written ?? {})).toEqual([]);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('defaultDeps.writeText replaces a leaf symlink instead of following it', async () => {
+    const { lstat } = await import('node:fs/promises');
+    const { defaultDeps } = await import('../src/core/deps.js');
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-toctou-'));
+    try {
+      const target = join(base, 'target.txt');
+      const link = join(base, 'report.html');
+      await writeFile(target, 'untouched', 'utf8');
+      await symlink(target, link);
+      await defaultDeps().writeText(link, 'new-report');
+      expect(await readFile(target, 'utf8')).toBe('untouched');
+      expect(await readFile(link, 'utf8')).toBe('new-report');
+      expect((await lstat(link)).isSymbolicLink()).toBe(false);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('defaultDeps.writeText preserves 0600 permissions when overwriting a regular file', async () => {
+    const { chmod, lstat } = await import('node:fs/promises');
+    const { defaultDeps } = await import('../src/core/deps.js');
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-mode-'));
+    try {
+      const report = join(base, 'report.html');
+      await writeFile(report, 'old-report', { encoding: 'utf8', mode: 0o600 });
+      await chmod(report, 0o600);
+      await defaultDeps().writeText(report, 'new-report');
+      expect(await readFile(report, 'utf8')).toBe('new-report');
+      expect((await lstat(report)).mode & 0o777).toBe(0o600);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('defaultDeps.writeText refuses a non-regular file without replacing it', async () => {
+    const { lstat } = await import('node:fs/promises');
+    const { defaultDeps } = await import('../src/core/deps.js');
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-special-'));
+    try {
+      const dir = join(base, 'report-dir');
+      await mkdir(dir);
+      await expect(defaultDeps().writeText(dir, 'new-report')).rejects.toThrow(/non-regular file/i);
+      expect((await lstat(dir)).isDirectory()).toBe(true);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
   });
 
   it('report --json returns all five charts in order, or writes them with --out', async () => {

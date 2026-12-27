@@ -1,7 +1,17 @@
 import { execFile } from 'node:child_process';
-import { randomInt } from 'node:crypto';
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { randomBytes, randomInt } from 'node:crypto';
+import {
+  access,
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { stateDir } from './store.js';
 
 export interface GitFacts {
@@ -88,7 +98,10 @@ export function realGit(): GitFacts {
       return lines(await git(root, ['diff', '--name-only', '--no-renames', '-z', from, to]), '\0');
     },
     async trackedFiles(root) {
-      return lines(await git(root, ['ls-files', '-z']), '\0');
+      if ((await head(root)) === null) {
+        return [];
+      }
+      return lines(await git(root, ['ls-tree', '-r', '--name-only', '-z', 'HEAD']), '\0');
     },
   };
 }
@@ -123,8 +136,44 @@ export function defaultDeps(): Deps {
     },
     readText: (source) => (source === '-' ? readStdin() : readFile(source, 'utf8')),
     async writeText(absPath, text) {
-      await mkdir(dirname(absPath), { recursive: true });
-      await writeFile(absPath, text, 'utf8');
+      const parent = dirname(absPath);
+      await mkdir(parent, { recursive: true });
+      const realParent = await realpath(parent);
+      const targetPath = join(realParent, basename(absPath));
+      let mode: number | undefined;
+      try {
+        const st = await lstat(targetPath);
+        if (!st.isFile() && !st.isSymbolicLink()) {
+          throw new Error(`Refusing to overwrite non-regular file: ${targetPath}`);
+        }
+        if (st.isFile()) {
+          mode = st.mode & 0o777;
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw error;
+        }
+      }
+      const tmpPath = join(
+        realParent,
+        `.${basename(absPath)}.${randomBytes(6).toString('hex')}.tmp`,
+      );
+      try {
+        await writeFile(
+          tmpPath,
+          text,
+          mode === undefined
+            ? { encoding: 'utf8', flag: 'wx' }
+            : { encoding: 'utf8', flag: 'wx', mode },
+        );
+        if (mode !== undefined) {
+          await chmod(tmpPath, mode);
+        }
+        await rename(tmpPath, targetPath);
+      } catch (error) {
+        await unlink(tmpPath).catch(() => undefined);
+        throw error;
+      }
     },
     print: (text) => {
       process.stdout.write(`${text}\n`);

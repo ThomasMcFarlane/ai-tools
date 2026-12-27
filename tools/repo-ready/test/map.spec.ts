@@ -343,6 +343,29 @@ describe('checkUpdate', () => {
     );
   });
 
+  it('moving an untouched area onto another active folder needs force', () => {
+    const moved = withArea(sampleMap(), 'a', { paths: ['src/b/**'] });
+    const r = checkUpdate(prev, moved, quiet);
+    expect(r.blocking).toEqual([]);
+    expect(r.forceable).toHaveLength(1);
+    expect(r.forceable[0]).toContain('"a"');
+    expect(r.forceable[0]).toContain('change its paths');
+  });
+
+  it('widening an untouched area onto additional tracked files needs force', () => {
+    const widened = withArea(sampleMap(), 'a', { paths: ['src/a/**', 'src/b/**'] });
+    const r = checkUpdate(prev, widened, quiet);
+    expect(r.blocking).toEqual([]);
+    expect(r.forceable).toHaveLength(1);
+    expect(r.forceable[0]).toContain('"a"');
+    expect(r.forceable[0]).toContain('change its paths');
+  });
+
+  it('adding a redundant path that covers no extra tracked files is allowed', () => {
+    const redundant = withArea(sampleMap(), 'a', { paths: ['src/a/**', 'src/a/*.ts'] });
+    expect(checkUpdate(prev, redundant, quiet)).toEqual({ blocking: [], forceable: [] });
+  });
+
   it('lowering a revision is blocking and cannot be forced', () =>
     expect(checkUpdate(prevWithA2, sampleMap(), quiet).blocking).toHaveLength(1));
 

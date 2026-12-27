@@ -234,8 +234,10 @@ export function checkUpdate(
 
   const tracked =
     ctx.trackedFiles !== null && ctx.trackedFiles.length > 0 ? ctx.trackedFiles : null;
+  const matchesTracked = (area: Area): boolean =>
+    tracked === null || tracked.some((f) => matchesAny(f, area.paths));
   for (const area of next.areas) {
-    if (tracked !== null && !tracked.some((f) => matchesAny(f, area.paths))) {
+    if (!matchesTracked(area)) {
       forceable.push(
         `Area "${area.id}" has paths that match no tracked file (${area.paths.join(', ')}); ${PATH_RULE}, and a folder needs /**.`,
       );
@@ -254,8 +256,7 @@ export function checkUpdate(
 
   const changed = ctx.comparable ? ctx.changedFiles : [];
   const droppable = (area: Area): boolean =>
-    changed.some((f) => matchesAny(f, area.paths)) ||
-    (tracked !== null && !tracked.some((f) => matchesAny(f, area.paths)));
+    changed.some((f) => matchesAny(f, area.paths)) || !matchesTracked(area);
   const why =
     tracked === null
       ? 'there is no list of tracked files to show its files are gone'
@@ -276,6 +277,14 @@ export function checkUpdate(
     }
     if (old.key && !now.key && !droppable(old)) {
       forceable.push(`Area "${old.id}" would stop being a key area, but ${why}.`);
+    }
+    const removedPath = old.paths.some((p) => !now.paths.includes(p)) && matchesTracked(now);
+    const addedPaths = now.paths.filter((p) => !old.paths.includes(p));
+    const expandsTracked =
+      tracked !== null &&
+      addedPaths.some((p) => tracked.some((f) => matchesAny(f, [p]) && !matchesAny(f, old.paths)));
+    if ((removedPath || expandsTracked) && !droppable(old)) {
+      forceable.push(`Area "${old.id}" would change its paths, but ${why}.`);
     }
     if (ctx.comparable && now.revision > old.revision) {
       const paths = [...old.paths, ...now.paths];
