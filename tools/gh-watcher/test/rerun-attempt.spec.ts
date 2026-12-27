@@ -46,6 +46,13 @@ describe('isNewer with run_attempt', () => {
     expect(isNewer(missing, attempt1)).toBe(false);
   });
 
+  it('prefers higher attempt for the same databaseId even when createdAt is missing on the higher attempt', () => {
+    const attempt1 = info({ attempt: 1, createdAt: '2026-01-01T00:00:00Z' });
+    const attempt2 = info({ attempt: 2, createdAt: undefined });
+    expect(isNewer(attempt2, attempt1)).toBe(true);
+    expect(isNewer(attempt1, attempt2)).toBe(false);
+  });
+
   it('deduplicates latestPerRun and latestPerWorkflow using attempt', () => {
     const a1 = info({ attempt: 1, status: 'completed', conclusion: 'success' });
     const a2 = info({ attempt: 2, status: 'in_progress', conclusion: null });
@@ -85,6 +92,33 @@ describe('snapshotToReport re-run deduplication', () => {
           run_attempt: 2,
           created_at: '2026-01-01T00:00:00Z',
         });
+        const entries = order === 'attempt1-first' ? [attempt1, attempt2] : [attempt2, attempt1];
+        const report = snapshotToReport(REPO, target, parseStatusResponse(snapshot(1, entries)));
+
+        expect(report.state).toBe('pending');
+        expect(report.runs).toHaveLength(1);
+        expect(report.runs[0]?.databaseId).toBe(1001);
+        expect(report.runs[0]?.attempt).toBe(2);
+      });
+    }
+  }
+
+  for (const { label, target } of [
+    { label: 'commit', target: { kind: 'commit' as const, sha: SHA } },
+    { label: 'run', target: { kind: 'run' as const, runId: 1001 } },
+  ]) {
+    for (const order of ['attempt1-first', 'attempt2-first'] as const) {
+      it(`selects active attempt 2 without created_at over completed attempt 1 with created_at for ${label} (${order})`, () => {
+        const attempt1 = run(1001, 'completed', 'success', {
+          name: 'CI',
+          run_attempt: 1,
+          created_at: '2026-01-01T00:00:00Z',
+        });
+        const attempt2 = run(1001, 'in_progress', null, {
+          name: 'CI',
+          run_attempt: 2,
+        });
+        delete attempt2.created_at;
         const entries = order === 'attempt1-first' ? [attempt1, attempt2] : [attempt2, attempt1];
         const report = snapshotToReport(REPO, target, parseStatusResponse(snapshot(1, entries)));
 

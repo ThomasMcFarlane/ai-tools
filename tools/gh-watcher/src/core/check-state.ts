@@ -22,15 +22,19 @@ export function isFailureish(conclusion: string | null): boolean {
 }
 
 export function isNewer(candidate: GhRunInfo, current: GhRunInfo): boolean {
+  if (candidate.databaseId === current.databaseId) {
+    const candidateAttempt = candidate.attempt ?? 0;
+    const currentAttempt = current.attempt ?? 0;
+    if (candidateAttempt !== currentAttempt) {
+      return candidateAttempt > currentAttempt;
+    }
+  }
   const left = candidate.createdAt ?? '';
   const right = current.createdAt ?? '';
   if (left !== right) {
     return left > right;
   }
-  if (candidate.databaseId !== current.databaseId) {
-    return candidate.databaseId > current.databaseId;
-  }
-  return (candidate.attempt ?? 0) > (current.attempt ?? 0);
+  return candidate.databaseId > current.databaseId;
 }
 
 /** Keep the newest attempt of each run id, so a re-run supersedes an earlier attempt of the same run. */

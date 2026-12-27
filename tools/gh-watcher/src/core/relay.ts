@@ -670,7 +670,7 @@ export function jobsByRun(snapshot: StatusResponse): Map<number, GhJobInfo[]> {
     const id = Number(run.id);
     const attempt = run.run_attempt !== undefined ? Number(run.run_attempt) : 0;
     const current = best.get(id);
-    if (current === undefined || attempt >= current.attempt) {
+    if (current === undefined || attempt > current.attempt) {
       best.set(id, {
         attempt,
         jobs: asArray(run.jobs).map((raw) => toJob(raw as RelayRunJob)),

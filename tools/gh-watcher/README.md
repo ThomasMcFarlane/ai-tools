@@ -435,10 +435,14 @@ Edge firing:
   state. Staying in that state does not refire; leaving and re-entering does.
 - Manual checks (`watch check`) always fire when the trigger condition holds.
 - The edge is keyed by the set of run IDs of the runs considered (head commit, latest
-  run per workflow) plus every other check with its status, so any status change of any check
-  resets the edge. A key saved by an older version (run ids only) counts as the same edge as
-  the new key when the run ids match, so an upgrade does not refire. A new attempt (a new run, e.g. after a push or sync) produces a different key, which resets the previous state to
-  `none`, so the hook can fire again for the new attempt.
+  run per workflow, with `#<attempt>` appended for attempts greater than 1) plus every other
+  check with its status, so any status change of any check resets the edge. A key saved by an
+  older version (run ids only) counts as the same edge as the new key when the run ids match,
+  so an upgrade does not refire; as a one-time exception, a watch already saved under a legacy
+  key without `#<attempt>` for a run at attempt 2 or higher treats the new `#<attempt>` key as
+  a new edge and fires once on upgrade. A new attempt (a new run, e.g. after a push or sync, or
+  a workflow re-run with a higher attempt) produces a different key, which resets the previous
+  state to `none`, so the hook can fire again for the new attempt.
 
 Pull request events (`prEvents` watches):
 
