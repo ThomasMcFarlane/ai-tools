@@ -326,6 +326,36 @@ describe('read commands', () => {
     }
   });
 
+  it('defaultDeps.writeText preserves 0600 permissions when overwriting a regular file', async () => {
+    const { chmod, lstat } = await import('node:fs/promises');
+    const { defaultDeps } = await import('../src/core/deps.js');
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-mode-'));
+    try {
+      const report = join(base, 'report.html');
+      await writeFile(report, 'old-report', { encoding: 'utf8', mode: 0o600 });
+      await chmod(report, 0o600);
+      await defaultDeps().writeText(report, 'new-report');
+      expect(await readFile(report, 'utf8')).toBe('new-report');
+      expect((await lstat(report)).mode & 0o777).toBe(0o600);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('defaultDeps.writeText refuses a non-regular file without replacing it', async () => {
+    const { lstat } = await import('node:fs/promises');
+    const { defaultDeps } = await import('../src/core/deps.js');
+    const base = await mkdtemp(join(tmpdir(), 'repo-ready-special-'));
+    try {
+      const dir = join(base, 'report-dir');
+      await mkdir(dir);
+      await expect(defaultDeps().writeText(dir, 'new-report')).rejects.toThrow(/non-regular file/i);
+      expect((await lstat(dir)).isDirectory()).toBe(true);
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
   it('report --json returns all five charts in order, or writes them with --out', async () => {
     const world = await worldWithMap();
     const r = await runCli(['report', '--json'], world);
