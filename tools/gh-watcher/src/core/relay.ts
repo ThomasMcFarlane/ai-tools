@@ -131,6 +131,8 @@ export interface PrStatusResponse extends RelayMeta {
   head_sha: string;
   head_ref: string;
   review_decision: string | null;
+  mergeable?: string;
+  merge_state_status?: string;
   merged_at?: string;
   merged_by?: string;
   merge_commit_sha?: string;
@@ -360,7 +362,7 @@ export function parsePrStatusResponse(raw: unknown): PrStatusResponse {
   } else if (typeof body['number'] === 'number') {
     response.pr = body['number'];
   }
-  for (const key of ['closed_at', 'updated_at'] as const) {
+  for (const key of ['closed_at', 'updated_at', 'mergeable', 'merge_state_status'] as const) {
     const value = optionalText(body[key]);
     if (value !== undefined) {
       response[key] = value;

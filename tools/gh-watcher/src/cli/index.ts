@@ -26,6 +26,7 @@ import { POLLING_REMOVED_MESSAGE, reportRelayError, usesRemovedFlag } from './re
 import { resolveRepoOrExit } from './repo.js';
 import { registerPrCommands } from './pr.js';
 import { registerWatchCommands } from './watch.js';
+import { registerDashboardCommands } from './dashboard.js';
 
 const MAX_WAIT_TIMEOUT_MS = 24 * 3_600_000;
 
@@ -375,6 +376,7 @@ function buildProgram(): Command {
     });
   registerPrCommands(p);
   registerWatchCommands(p);
+  registerDashboardCommands(p);
   return p;
 }
 
