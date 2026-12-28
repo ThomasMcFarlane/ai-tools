@@ -142,19 +142,12 @@ export async function startDashboardServer(
     }
   };
   const writeToClient = (res: ServerResponse, chunk: string): void => {
-    if (
-      res.destroyed ||
-      res.writableEnded ||
-      res.writableLength + Buffer.byteLength(chunk, 'utf8') > maxClientBufferBytes
-    ) {
+    if (res.destroyed || res.writableEnded || res.writableLength > maxClientBufferBytes) {
       evictClient(res);
       return;
     }
     try {
-      const ok = res.write(chunk);
-      if (!ok && res.writableLength > maxClientBufferBytes) {
-        evictClient(res);
-      }
+      res.write(chunk);
     } catch {
       evictClient(res);
     }

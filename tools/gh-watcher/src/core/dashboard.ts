@@ -53,6 +53,7 @@ export const DASHBOARD_LONG_POLL_SECONDS = 25;
 export const DASHBOARD_RECONCILE_INTERVAL_MS = 10_000;
 export const DASHBOARD_DEBOUNCE_MS = 50;
 export const DASHBOARD_DEBOUNCE_MAX_WAIT_MS = 250;
+export const DASHBOARD_PROBE_TIMEOUT_MS = 5_000;
 const LOOP_RETRY_BASE_MS = 1_000;
 const LOOP_RETRY_MAX_MS = 30_000;
 
@@ -91,12 +92,14 @@ export interface DashboardStreamOptions {
   debounceMs?: number;
   debounceMaxWaitMs?: number;
   waitSeconds?: number;
+  probeTimeoutMs?: number;
   loadState?: () => Promise<GhWatcherState>;
   readWaits?: (dir: string) => Promise<ClassifiedWait[]>;
   watchDir?: DirectoryWatchFn;
   createRelay?: (config: {
     baseUrl: string | undefined;
     signal: AbortSignal;
+    deadline?: number;
     onError?: (error: unknown) => void;
   }) => DashboardRelayClient;
 }
@@ -108,6 +111,9 @@ export function sanitizeExternalUrl(raw: string | undefined): string | undefined
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    if (parsed.hostname.toLowerCase() !== 'github.com') {
       return undefined;
     }
     if (parsed.username.length > 0 || parsed.password.length > 0) {
@@ -636,6 +642,36 @@ function mergeSourceHealth(a: SourceHealth, b: SourceHealth): SourceHealth {
   return merged;
 }
 
+function applyUnchangedMeta<T extends RelayMeta>(current: T, next: RelayMeta): T {
+  const updated: T = {
+    ...current,
+    stale: next.stale,
+    error: next.error,
+    bootChanged: next.bootChanged,
+  };
+  if (next.fetched_at !== undefined) {
+    updated.fetched_at = next.fetched_at;
+  } else {
+    delete updated.fetched_at;
+  }
+  if (next.pending !== undefined) {
+    updated.pending = next.pending;
+  } else {
+    delete updated.pending;
+  }
+  if (next.warning !== undefined) {
+    updated.warning = next.warning;
+  } else {
+    delete updated.warning;
+  }
+  if (next.boot !== undefined) {
+    updated.boot = next.boot;
+  } else {
+    delete updated.boot;
+  }
+  return updated;
+}
+
 function sameSourceHealth(a: SourceHealth, b: SourceHealth): boolean {
   return a.state === b.state && a.fetchedAt === b.fetchedAt && a.warning === b.warning;
 }
@@ -705,12 +741,14 @@ export class DashboardStream {
   private readonly debounceMs: number;
   private readonly debounceMaxWaitMs: number;
   private readonly waitSeconds: number;
+  private readonly probeTimeoutMs: number;
   private readonly loadStateFn: () => Promise<GhWatcherState>;
   private readonly readWaitsFn: (dir: string) => Promise<ClassifiedWait[]>;
   private readonly watchDirFn: DirectoryWatchFn;
   private readonly createRelayFn: (config: {
     baseUrl: string | undefined;
     signal: AbortSignal;
+    deadline?: number;
     onError?: (error: unknown) => void;
   }) => DashboardRelayClient;
 
@@ -738,18 +776,19 @@ export class DashboardStream {
     this.debounceMs = options.debounceMs ?? DASHBOARD_DEBOUNCE_MS;
     this.debounceMaxWaitMs = options.debounceMaxWaitMs ?? DASHBOARD_DEBOUNCE_MAX_WAIT_MS;
     this.waitSeconds = options.waitSeconds ?? DASHBOARD_LONG_POLL_SECONDS;
+    this.probeTimeoutMs = options.probeTimeoutMs ?? DASHBOARD_PROBE_TIMEOUT_MS;
     this.loadStateFn = options.loadState ?? (() => loadState(this.stateDirPath));
     this.readWaitsFn = options.readWaits ?? ((dir) => defaultReadWaits({ dir, now: this.now }));
     this.watchDirFn = options.watchDir ?? defaultWatchDir;
     this.createRelayFn =
       options.createRelay ??
-      (({ baseUrl, signal, onError }) =>
+      (({ baseUrl, signal, deadline, onError }) =>
         new RelaySession({
           baseUrl,
           signal,
           onError,
           now: this.now,
-          deadline: Number.POSITIVE_INFINITY,
+          deadline: deadline ?? Number.POSITIVE_INFINITY,
           log: () => {
             // Suppress relay stderr logs inside dashboard stream to keep stdout/stderr clean.
           },
@@ -1034,7 +1073,15 @@ export class DashboardStream {
 
   private async probeEntryOnce(entry: RowEntry): Promise<void> {
     const controller = new AbortController();
-    const relay = this.createRelayFn({ baseUrl: this.eventsUrl, signal: controller.signal });
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, this.probeTimeoutMs);
+    timer.unref?.();
+    const relay = this.createRelayFn({
+      baseUrl: this.eventsUrl,
+      signal: controller.signal,
+      deadline: this.now(),
+    });
     const tasks: Promise<void>[] = [];
     tasks.push(
       relay
@@ -1043,12 +1090,8 @@ export class DashboardStream {
           entry.status = res;
           entry.statusFailed = false;
         })
-        .catch((error) => {
-          if (error instanceof RelayNotConfiguredError) {
-            entry.statusFailed = true;
-          } else if (!isAbortError(error)) {
-            entry.statusFailed = true;
-          }
+        .catch(() => {
+          entry.statusFailed = true;
         }),
     );
     const prTarget = prTargetOf(entry.target);
@@ -1060,35 +1103,50 @@ export class DashboardStream {
             entry.pr = res;
             entry.prFailed = false;
           })
-          .catch((error) => {
-            if (!isAbortError(error)) {
-              entry.prFailed = true;
-            }
+          .catch(() => {
+            entry.prFailed = true;
           }),
       );
     }
-    await Promise.all(tasks);
+    try {
+      await Promise.all(tasks);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private startEntrySubscription(entry: RowEntry): void {
     const controller = new AbortController();
     entry.controller = controller;
-    const relay = this.createRelayFn({
+    const isActive = (): boolean =>
+      !controller.signal.aborted && !this.stopped && this.entries.get(entry.rowKey) === entry;
+    const statusRelay = this.createRelayFn({
       baseUrl: this.eventsUrl,
       signal: controller.signal,
       onError: () => {
-        if (controller.signal.aborted || this.stopped || this.entries.get(entry.rowKey) !== entry) {
+        if (!isActive()) {
           return;
         }
         entry.statusFailed = true;
         this.safeEmitIfChanged(entry);
       },
     });
-    void this.runStatusLoop(entry, relay, controller.signal).catch(() => {
+    void this.runStatusLoop(entry, statusRelay, controller.signal).catch(() => {
       // Errors are isolated inside the loop.
     });
     if (hasPrChannel(entry.target)) {
-      void this.runPrLoop(entry, relay, controller.signal).catch(() => {
+      const prRelay = this.createRelayFn({
+        baseUrl: this.eventsUrl,
+        signal: controller.signal,
+        onError: () => {
+          if (!isActive()) {
+            return;
+          }
+          entry.prFailed = true;
+          this.safeEmitIfChanged(entry);
+        },
+      });
+      void this.runPrLoop(entry, prRelay, controller.signal).catch(() => {
         // Errors are isolated inside the loop.
       });
     }
@@ -1127,7 +1185,8 @@ export class DashboardStream {
           entry.statusFailed = false;
           after = res.rev;
           this.safeEmitIfChanged(entry);
-        } else if (entry.statusFailed) {
+        } else {
+          entry.status = applyUnchangedMeta(entry.status!, res);
           entry.statusFailed = false;
           this.safeEmitIfChanged(entry);
         }
@@ -1177,7 +1236,8 @@ export class DashboardStream {
           entry.prFailed = false;
           after = res.rev;
           this.safeEmitIfChanged(entry);
-        } else if (entry.prFailed) {
+        } else {
+          entry.pr = applyUnchangedMeta(entry.pr!, res);
           entry.prFailed = false;
           this.safeEmitIfChanged(entry);
         }

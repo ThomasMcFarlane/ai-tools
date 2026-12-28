@@ -141,13 +141,22 @@ function makeStaticRelay(status: StatusResponse, pr: PrStatusResponse): Dashboar
 }
 
 describe('sanitizeExternalUrl', () => {
-  it('allows https URLs and rejects all other schemes and invalid strings', () => {
-    expect(sanitizeExternalUrl('https://github.com/octo-org/hello-world/pull/17')).toBe(
+  it('allows only https://github.com/ URLs without credentials and rejects all others', () => {
+    expect(sanitizeExternalUrl('https://github.com/octo-org/hello-world/pull/1')).toBe(
+      'https://github.com/octo-org/hello-world/pull/1',
+    );
+    expect(sanitizeExternalUrl('https://GITHUB.COM/octo-org/hello-world/pull/17')).toBe(
       'https://github.com/octo-org/hello-world/pull/17',
     );
+    expect(sanitizeExternalUrl('https://jenkins.corp.internal/job/42')).toBeUndefined();
+    expect(
+      sanitizeExternalUrl('https://user:pass@github.com/octo-org/hello-world/pull/1'),
+    ).toBeUndefined();
+    expect(
+      sanitizeExternalUrl('https://user@github.com/octo-org/hello-world/pull/1'),
+    ).toBeUndefined();
+    expect(sanitizeExternalUrl('http://github.com/octo-org/hello-world/pull/1')).toBeUndefined();
     expect(sanitizeExternalUrl('http://example.com/run/1')).toBeUndefined();
-    expect(sanitizeExternalUrl('https://user:pass@example.com/pr/1')).toBeUndefined();
-    expect(sanitizeExternalUrl('https://user@example.com/pr/1')).toBeUndefined();
     expect(sanitizeExternalUrl('javascript:alert(1)')).toBeUndefined();
     expect(sanitizeExternalUrl('data:text/html,<script>x</script>')).toBeUndefined();
     expect(sanitizeExternalUrl('not-a-url')).toBeUndefined();
@@ -383,7 +392,7 @@ describe('DashboardStream', () => {
     expect(card.rows).toHaveLength(1);
   });
 
-  it('never leaks internal hostnames from commit status URLs into check id or t3.card.v1', async () => {
+  it('never leaks internal hostnames from https or http commit status URLs into rows or t3.card.v1', async () => {
     const stream = new DashboardStream({
       eventsUrl: 'https://relay.example.com',
       now: () => NOW_MS,
@@ -399,7 +408,14 @@ describe('DashboardStream', () => {
                 id: 9,
                 context: 'ci/jenkins',
                 state: 'success',
-                target_url: 'http://jenkins.corp.internal:8080/job/build/42',
+                target_url: 'https://jenkins.corp.internal/job/42',
+                updated_at: '2026-12-28T09:58:00.000Z',
+              },
+              {
+                id: 10,
+                context: 'ci/github',
+                state: 'success',
+                target_url: 'https://github.com/octo-org/hello-world/pull/1',
                 updated_at: '2026-12-28T09:58:00.000Z',
               },
             ],
@@ -414,9 +430,11 @@ describe('DashboardStream', () => {
     const serializedCard = JSON.stringify(card);
     expect(serializedSnapshot).not.toContain('jenkins.corp.internal');
     expect(serializedCard).not.toContain('jenkins.corp.internal');
-    expect(snapshot.rows[0]!.github.checks.items[0]?.id).toMatch(
-      /^status:ci\/jenkins:[0-9a-f]{12}$/,
-    );
+    const jenkinsItem = snapshot.rows[0]!.github.checks.items.find((i) => i.name === 'ci/jenkins');
+    expect(jenkinsItem?.url).toBeUndefined();
+    expect(jenkinsItem?.id).toMatch(/^status:ci\/jenkins:[0-9a-f]{12}$/);
+    const githubItem = snapshot.rows[0]!.github.checks.items.find((i) => i.name === 'ci/github');
+    expect(githubItem?.url).toBe('https://github.com/octo-org/hello-world/pull/1');
   });
 
   it('handles malformed relay payloads (null run entries and job html_url: null) without crashing', async () => {
@@ -563,5 +581,162 @@ describe('DashboardStream', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('completes readOnce promptly and marks source error when relay hangs past probeTimeoutMs', async () => {
+    const stream = new DashboardStream({
+      eventsUrl: 'https://relay.example.com',
+      now: () => NOW_MS,
+      probeTimeoutMs: 50,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [makeWatch()], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+      createRelay: ({ signal }) => ({
+        status: () =>
+          new Promise<StatusResponse>((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+        prStatus: () =>
+          new Promise<PrStatusResponse>((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }),
+      }),
+    });
+
+    const start = Date.now();
+    const snapshot = await stream.readOnce();
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(snapshot.source).toEqual({ state: 'error', warning: 'relay-unreachable' });
+    expect(snapshot.rows[0]!.source).toEqual({ state: 'error', warning: 'relay-unreachable' });
+  });
+
+  it('keeps row source error when status succeeds and pr-status fails with HTTP 500', async () => {
+    let statusCalls = 0;
+    let prCalls = 0;
+    let resolveSecondStatus!: (value: StatusResponse) => void;
+    let resolveSecondPr!: (value: PrStatusResponse) => void;
+    const stream = new DashboardStream({
+      eventsUrl: 'https://relay.example.com',
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [makeWatch()], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+      createRelay: ({ onError }) => ({
+        status: async () => {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            return makeStatusResponse({ rev: 1, changed: true });
+          }
+          if (statusCalls === 2) {
+            return await new Promise<StatusResponse>((resolve) => {
+              resolveSecondStatus = resolve;
+            });
+          }
+          return await new Promise<StatusResponse>(() => {});
+        },
+        prStatus: async () => {
+          prCalls += 1;
+          if (prCalls === 1) {
+            onError?.(new Error('HTTP 500'));
+            throw new Error('HTTP 500');
+          }
+          return await new Promise<PrStatusResponse>((resolve) => {
+            resolveSecondPr = resolve;
+          });
+        },
+      }),
+    });
+
+    await stream.start();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stream.snapshot().rows[0]!.source).toMatchObject({
+      state: 'error',
+      warning: 'relay-unreachable',
+    });
+
+    // A succeeding status poll must NOT clear prFailed.
+    resolveSecondStatus(makeStatusResponse({ rev: 2, changed: true }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stream.snapshot().rows[0]!.source).toMatchObject({
+      state: 'error',
+      warning: 'relay-unreachable',
+    });
+
+    void resolveSecondPr;
+    await stream.stop();
+  });
+
+  it('updates row source health on changed: false replies for stale and relay-restarted recovery', async () => {
+    let statusCall = 0;
+    let prCall = 0;
+    let sendStatus!: (res: StatusResponse) => void;
+    const stream = new DashboardStream({
+      eventsUrl: 'https://relay.example.com',
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [makeWatch()], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+      createRelay: () => ({
+        status: async () => {
+          statusCall += 1;
+          if (statusCall === 1) {
+            return makeStatusResponse({ rev: 1, changed: true, stale: false, bootChanged: false });
+          }
+          return await new Promise<StatusResponse>((resolve) => {
+            sendStatus = resolve;
+          });
+        },
+        prStatus: async () => {
+          prCall += 1;
+          if (prCall === 1) {
+            return makePrResponse({ rev: 1, changed: true, stale: false, bootChanged: false });
+          }
+          return await new Promise<PrStatusResponse>(() => {});
+        },
+      }),
+    });
+
+    await stream.start();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stream.snapshot().rows[0]!.source.state).toBe('live');
+
+    // changed: false with stale: true transitions row to stale.
+    sendStatus(makeStatusResponse({ rev: 1, changed: false, stale: true, error: null }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stream.snapshot().rows[0]!.source).toMatchObject({
+      state: 'stale',
+      warning: 'snapshot-stale',
+    });
+
+    // changed: false with bootChanged: true transitions row to relay-restarted.
+    sendStatus(
+      makeStatusResponse({ rev: 0, changed: false, stale: false, error: null, bootChanged: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stream.snapshot().rows[0]!.source).toMatchObject({
+      state: 'stale',
+      warning: 'relay-restarted',
+    });
+
+    // Subsequent healthy changed: false clears relay-restarted back to live.
+    sendStatus(
+      makeStatusResponse({ rev: 0, changed: false, stale: false, error: null, bootChanged: false }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(stream.snapshot().rows[0]!.source.state).toBe('live');
+    expect(stream.snapshot().rows[0]!.source.warning).toBeUndefined();
+
+    await stream.stop();
   });
 });

@@ -269,12 +269,21 @@ describe('dashboard SSE server', () => {
     expect(res.headers['access-control-allow-origin']).toBeUndefined();
   });
 
-  it('disconnects a stalled SSE client whose buffer exceeds maxClientBufferBytes', async () => {
-    let currentState: GhWatcherState = { watchers: [], lastFired: {} };
+  it('delivers a >300 KiB initial snapshot to a healthy client without disconnecting', async () => {
+    const bigWatchers = Array.from({ length: 1200 }, (_, i) => ({
+      name: `watcher-${String(i).padStart(4, '0')}-with-a-reasonably-long-name-for-size`,
+      repo: 'octo-org/hello-world',
+      target: { kind: 'pr' as const, number: i + 1 },
+      triggers: { failure: true, success: true },
+      hook: { kind: 'exec' as const, command: 'echo hidden' },
+      intervalSeconds: 30,
+      createdAt: '2026-12-28T09:00:00.000Z',
+    }));
     const stream = new DashboardStream({
+      generation: 'gen-big',
       now: () => NOW_MS,
       reconcileIntervalMs: 0,
-      loadState: async () => currentState,
+      loadState: async () => ({ watchers: bigWatchers, lastFired: {} }),
       readWaits: async () => [],
       watchDir: () => ({ close: () => {} }),
     });
@@ -282,25 +291,79 @@ describe('dashboard SSE server', () => {
       host: '127.0.0.1',
       port: 0,
       keepaliveMs: 0,
-      maxClientBufferBytes: 10,
+      maxClientBufferBytes: 256 * 1024,
     });
     servers.push(running);
+
+    const frame = await readFirstSseEvent(`${running.url}/events`);
+    expect(frame.status).toBe(200);
+    expect(Buffer.byteLength(frame.body, 'utf8')).toBeGreaterThan(300 * 1024);
+    expect(frame.body).toContain('event: snapshot\n');
+    expect(frame.body).toContain('id: gen-big:1\n');
+    const dataLine = frame.body.split('\n').find((line) => line.startsWith('data: '));
+    expect(dataLine).toBeDefined();
+    const parsed = JSON.parse(dataLine!.slice('data: '.length)) as { rows: unknown[] };
+    expect(parsed.rows).toHaveLength(1200);
+  });
+
+  it('disconnects a stalled SSE client whose buffer exceeds maxClientBufferBytes', async () => {
+    let watcherCount = 0;
+    const stream = new DashboardStream({
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({
+        watchers: Array.from({ length: watcherCount }, (_, i) => ({
+          name: `w-${i}`,
+          repo: 'octo-org/hello-world',
+          target: { kind: 'pr' as const, number: i + 1 },
+          triggers: { failure: true, success: true },
+          hook: { kind: 'exec' as const, command: 'echo ok' },
+          intervalSeconds: 30,
+          createdAt: '2026-12-28T09:00:00.000Z',
+        })),
+        lastFired: {},
+      }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+    });
+    const running = await startDashboardServer(stream, {
+      host: '127.0.0.1',
+      port: 0,
+      keepaliveMs: 0,
+      maxClientBufferBytes: 1024,
+    });
+    servers.push(running);
+
+    let backlog = 0;
+    running.server.on('request', (_req, res) => {
+      Object.defineProperty(res, 'writableLength', {
+        get: () => backlog,
+        configurable: true,
+      });
+    });
 
     const closed = await new Promise<boolean>((resolve) => {
       const socket = createConnection({ host: '127.0.0.1', port: running.port }, () => {
         socket.write(`GET /events HTTP/1.1\r\nHost: 127.0.0.1:${running.port}\r\n\r\n`);
       });
       socket.resume();
-      socket.on('close', () => resolve(true));
-      socket.on('error', () => resolve(true));
-      setTimeout(() => {
-        currentState = { watchers: [], lastFired: {} };
-        void stream.syncNow();
-      }, 20);
-      setTimeout(() => {
+      const timeout = setTimeout(() => {
         socket.destroy();
         resolve(false);
-      }, 1000);
+      }, 1500);
+      socket.once('close', () => {
+        clearTimeout(timeout);
+        resolve(true);
+      });
+      socket.once('error', () => {
+        clearTimeout(timeout);
+        resolve(true);
+      });
+      setTimeout(() => {
+        backlog = 2048;
+        watcherCount = 1;
+        void stream.syncNow();
+      }, 30);
     });
     expect(closed).toBe(true);
   });
