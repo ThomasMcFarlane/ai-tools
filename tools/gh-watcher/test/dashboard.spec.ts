@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DashboardStream,
@@ -143,6 +146,8 @@ describe('sanitizeExternalUrl', () => {
       'https://github.com/octo-org/hello-world/pull/17',
     );
     expect(sanitizeExternalUrl('http://example.com/run/1')).toBeUndefined();
+    expect(sanitizeExternalUrl('https://user:pass@example.com/pr/1')).toBeUndefined();
+    expect(sanitizeExternalUrl('https://user@example.com/pr/1')).toBeUndefined();
     expect(sanitizeExternalUrl('javascript:alert(1)')).toBeUndefined();
     expect(sanitizeExternalUrl('data:text/html,<script>x</script>')).toBeUndefined();
     expect(sanitizeExternalUrl('not-a-url')).toBeUndefined();
@@ -376,5 +381,187 @@ describe('DashboardStream', () => {
       noneRows: 0,
     });
     expect(card.rows).toHaveLength(1);
+  });
+
+  it('never leaks internal hostnames from commit status URLs into check id or t3.card.v1', async () => {
+    const stream = new DashboardStream({
+      eventsUrl: 'https://relay.example.com',
+      now: () => NOW_MS,
+      loadState: async () => ({ watchers: [makeWatch()], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+      createRelay: () =>
+        makeStaticRelay(
+          makeStatusResponse({
+            runs: [],
+            statuses: [
+              {
+                id: 9,
+                context: 'ci/jenkins',
+                state: 'success',
+                target_url: 'http://jenkins.corp.internal:8080/job/build/42',
+                updated_at: '2026-12-28T09:58:00.000Z',
+              },
+            ],
+          }),
+          makePrResponse(),
+        ),
+    });
+
+    const snapshot = await stream.readOnce();
+    const card = toCiWatchCard(snapshot);
+    const serializedSnapshot = JSON.stringify(snapshot);
+    const serializedCard = JSON.stringify(card);
+    expect(serializedSnapshot).not.toContain('jenkins.corp.internal');
+    expect(serializedCard).not.toContain('jenkins.corp.internal');
+    expect(snapshot.rows[0]!.github.checks.items[0]?.id).toMatch(
+      /^status:ci\/jenkins:[0-9a-f]{12}$/,
+    );
+  });
+
+  it('handles malformed relay payloads (null run entries and job html_url: null) without crashing', async () => {
+    const stream = new DashboardStream({
+      eventsUrl: 'https://relay.example.com',
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [makeWatch()], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+      createRelay: () =>
+        makeStaticRelay(
+          makeStatusResponse({
+            runs: [
+              null as unknown as StatusResponse['runs'][number],
+              {
+                id: 201,
+                name: 'Build',
+                status: 'completed',
+                conclusion: 'success',
+                html_url: null as unknown as string,
+                jobs: [
+                  null as unknown as Record<string, unknown>,
+                  {
+                    name: 'compile',
+                    status: 'completed',
+                    conclusion: 'success',
+                    html_url: null,
+                    steps: [null],
+                  },
+                ],
+              } as unknown as StatusResponse['runs'][number],
+            ],
+          }),
+          makePrResponse(),
+        ),
+    });
+
+    const snapshot = await stream.readOnce();
+    expect(snapshot.rows).toHaveLength(1);
+    expect(snapshot.rows[0]!.github.checks.items).toHaveLength(1);
+    expect(snapshot.rows[0]!.github.checks.items[0]?.name).toBe('Build');
+    expect(snapshot.rows[0]!.github.checks.items[0]?.jobs?.[0]?.name).toBe('compile');
+    expect(snapshot.rows[0]!.github.checks.items[0]?.jobs?.[0]?.url).toBeUndefined();
+  });
+
+  it('reads watchers.json from options.stateDir and skips malformed entries silently', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gh-watcher-dash-'));
+    try {
+      await writeFile(
+        join(dir, 'watchers.json'),
+        JSON.stringify({
+          watchers: [
+            null,
+            { name: 'missing-target', repo: 'octo-org/hello-world' },
+            makeWatch({ name: 'valid-watch' }),
+          ],
+          lastFired: {},
+        }),
+        'utf8',
+      );
+      const stream = new DashboardStream({
+        stateDir: dir,
+        waitsDir: join(dir, 'waits'),
+        now: () => NOW_MS,
+        reconcileIntervalMs: 0,
+        watchDir: () => ({ close: () => {} }),
+      });
+
+      const snapshot = await stream.start();
+      expect(snapshot.rows).toHaveLength(1);
+      expect(snapshot.rows[0]!.target.watchNames).toEqual(['valid-watch']);
+      await stream.syncNow();
+      await stream.stop();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports source.state error with warning relay-unreachable on relay outage', async () => {
+    let reportRelayError: ((error: unknown) => void) | undefined;
+    const stream = new DashboardStream({
+      eventsUrl: 'https://relay.example.com',
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [makeWatch()], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+      createRelay: ({ onError }) => {
+        reportRelayError = onError;
+        return {
+          status: () => new Promise<StatusResponse>(() => {}),
+          prStatus: () => new Promise<PrStatusResponse>(() => {}),
+        };
+      },
+    });
+
+    const initial = await stream.start();
+    expect(initial.source.state).toBe('live');
+
+    expect(reportRelayError).toBeDefined();
+    reportRelayError!(new Error('ECONNREFUSED'));
+
+    const after = stream.snapshot();
+    expect(after.source).toEqual({ state: 'error', warning: 'relay-unreachable' });
+    expect(after.rows[0]!.source).toEqual({ state: 'error', warning: 'relay-unreachable' });
+    await stream.stop();
+  });
+
+  it('triggers debounced sync within max-wait cap under continuous watch events', async () => {
+    vi.useFakeTimers();
+    try {
+      let onWatchEvent: (() => void) | undefined;
+      let loadCount = 0;
+      const stream = new DashboardStream({
+        now: () => NOW_MS,
+        reconcileIntervalMs: 0,
+        debounceMs: 50,
+        debounceMaxWaitMs: 120,
+        loadState: async () => {
+          loadCount += 1;
+          return { watchers: [], lastFired: {} };
+        },
+        readWaits: async () => [],
+        watchDir: (_dir, cb) => {
+          if (onWatchEvent === undefined) {
+            onWatchEvent = cb;
+          }
+          return { close: () => {} };
+        },
+      });
+
+      await stream.start();
+      expect(loadCount).toBe(1);
+
+      // Fire events every 20ms for 160ms; without max-wait cap, debounceMs=50 would starve forever.
+      for (let t = 0; t < 8; t += 1) {
+        onWatchEvent!();
+        await vi.advanceTimersByTimeAsync(20);
+      }
+
+      expect(loadCount).toBeGreaterThanOrEqual(2);
+      await stream.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

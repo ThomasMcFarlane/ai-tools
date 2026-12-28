@@ -21,14 +21,15 @@ export function stateDir(): string {
   return join(base, 'ai-tools', 'gh-watcher');
 }
 
-function statePath(): string {
-  return join(stateDir(), STATE_FILE);
+function statePath(dir?: string): string {
+  return join(dir ?? stateDir(), STATE_FILE);
 }
 
-export async function loadState(): Promise<GhWatcherState> {
+export async function loadState(dir?: string): Promise<GhWatcherState> {
+  const file = statePath(dir);
   let raw: string;
   try {
-    raw = await readFile(statePath(), 'utf8');
+    raw = await readFile(file, 'utf8');
   } catch {
     return { watchers: [], lastFired: {} };
   }
@@ -36,11 +37,12 @@ export async function loadState(): Promise<GhWatcherState> {
     const parsed = JSON.parse(raw) as Partial<GhWatcherState>;
     return {
       watchers: Array.isArray(parsed.watchers) ? parsed.watchers : [],
-      lastFired: parsed.lastFired !== null && typeof parsed.lastFired === 'object' ? parsed.lastFired : {},
+      lastFired:
+        parsed.lastFired !== null && typeof parsed.lastFired === 'object' ? parsed.lastFired : {},
     };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.warn(`[gh-watcher] corrupt state file at ${statePath()}: ${message}`);
+    console.warn(`[gh-watcher] corrupt state file at ${file}: ${message}`);
     return { watchers: [], lastFired: {} };
   }
 }

@@ -104,11 +104,23 @@ async function dashboardAction(flags: DashboardFlags): Promise<void> {
   });
 
   if (flags.stream) {
+    let initialWritten = false;
+    const pending: string[] = [];
     const unsubscribe = stream.subscribe((message) => {
-      process.stdout.write(`${JSON.stringify(message)}\n`);
+      const line = `${JSON.stringify(message)}\n`;
+      if (!initialWritten) {
+        pending.push(line);
+        return;
+      }
+      process.stdout.write(line);
     });
     const initial = await stream.start();
     process.stdout.write(`${JSON.stringify(initial)}\n`);
+    initialWritten = true;
+    for (const line of pending) {
+      process.stdout.write(line);
+    }
+    pending.length = 0;
     await waitForShutdownSignal();
     unsubscribe();
     await stream.stop();
@@ -130,8 +142,17 @@ async function dashboardAction(flags: DashboardFlags): Promise<void> {
 async function dashboardServeAction(flags: DashboardServeFlags): Promise<void> {
   const host = flags.host ?? DEFAULT_DASHBOARD_HOST;
   const port = parsePort(flags.port);
-  const tokenEnv = flags.tokenEnv ?? DEFAULT_DASHBOARD_TOKEN_ENV;
-  const authToken = process.env[tokenEnv];
+  const explicitTokenEnv = flags.tokenEnv;
+  const tokenEnv = explicitTokenEnv ?? DEFAULT_DASHBOARD_TOKEN_ENV;
+  const rawToken = process.env[tokenEnv];
+  if (explicitTokenEnv !== undefined && (rawToken === undefined || rawToken.trim().length === 0)) {
+    process.stderr.write(
+      `error: environment variable "${explicitTokenEnv}" specified by --token-env is unset or empty\n`,
+    );
+    process.exitCode = 2;
+    return;
+  }
+  const authToken = rawToken !== undefined && rawToken.trim().length > 0 ? rawToken : undefined;
   const eventsUrl = resolveEventsUrl(flags.eventsUrl);
 
   const stream = new DashboardStream({
@@ -173,8 +194,7 @@ export function registerDashboardCommands(program: Command): void {
     .option('--port <port>', 'bind port', String(DEFAULT_DASHBOARD_PORT))
     .option(
       '--token-env <name>',
-      'environment variable holding an optional Bearer auth token',
-      DEFAULT_DASHBOARD_TOKEN_ENV,
+      `environment variable holding an optional Bearer auth token (defaults to ${DEFAULT_DASHBOARD_TOKEN_ENV})`,
     )
     .option('--cors-origin <origin>', 'exact allowed CORS origin (never "*" with auth)')
     .option('--repo <owner/name>', 'filter to a single repository in OWNER/NAME form')

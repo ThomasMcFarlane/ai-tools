@@ -1,7 +1,10 @@
 import { request as httpRequest } from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { createConnection } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { run as runCli } from '../src/cli/index.js';
 import { DashboardStream } from '../src/core/dashboard.js';
 import {
+  isAllowedLoopbackHostHeader,
   isLoopbackHost,
   startDashboardServer,
   type RunningDashboardServer,
@@ -161,19 +164,268 @@ describe('dashboard SSE server', () => {
     expect(first.status).toBe(200);
     expect(first.contentType).toContain('text/event-stream');
     expect(first.body).toContain('event: snapshot\n');
-    expect(first.body).toContain('id: sse-gen-1:2\n');
+    expect(first.body).toContain('id: sse-gen-1:1\n');
     expect(first.body).not.toContain('never-expose-this');
     expect(first.body).not.toContain('test-token-value');
 
     const reconnect = await readFirstSseEvent(`${running.url}/api/dashboard/events`, {
       Authorization: 'Bearer test-token-value',
-      'Last-Event-ID': 'sse-gen-1:2',
+      'Last-Event-ID': 'sse-gen-1:1',
     });
     expect(reconnect.status).toBe(200);
     expect(reconnect.body).toContain('event: snapshot\n');
-    expect(reconnect.body).toContain('id: sse-gen-1:3\n');
+    expect(reconnect.body).toContain('id: sse-gen-1:1\n');
 
     const missing = await fetchText(`${running.url}/nope`);
     expect(missing.status).toBe(404);
+  });
+
+  it('returns 400 for malformed URL GET // without token and stays alive', async () => {
+    const stream = new DashboardStream({
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+    });
+    const running = await startDashboardServer(stream, {
+      host: '127.0.0.1',
+      port: 0,
+      keepaliveMs: 0,
+    });
+    servers.push(running);
+
+    const rawResponse = await new Promise<string>((resolve, reject) => {
+      const socket = createConnection({ host: '127.0.0.1', port: running.port }, () => {
+        socket.write(
+          `GET // HTTP/1.1\r\nHost: 127.0.0.1:${running.port}\r\nConnection: close\r\n\r\n`,
+        );
+      });
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => {
+        data += chunk;
+      });
+      socket.on('end', () => resolve(data));
+      socket.on('error', reject);
+    });
+    expect(rawResponse).toContain('HTTP/1.1 400');
+    expect(rawResponse).toContain('{"error":"bad_request"}');
+
+    const health = await fetchText(`${running.url}/healthz`);
+    expect(health.status).toBe(200);
+  });
+
+  it('rejects DNS rebinding Host headers on loopback without token and allows valid loopback hosts', async () => {
+    expect(isAllowedLoopbackHostHeader('127.0.0.1:7788')).toBe(true);
+    expect(isAllowedLoopbackHostHeader('localhost')).toBe(true);
+    expect(isAllowedLoopbackHostHeader('[::1]:7788')).toBe(true);
+    expect(isAllowedLoopbackHostHeader('evil.example.com')).toBe(false);
+    expect(isAllowedLoopbackHostHeader(undefined)).toBe(false);
+
+    const stream = new DashboardStream({
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+    });
+    const running = await startDashboardServer(stream, {
+      host: '127.0.0.1',
+      port: 0,
+      keepaliveMs: 0,
+    });
+    servers.push(running);
+
+    const bad = await fetchText(`${running.url}/healthz`, { Host: 'evil.example.com' });
+    expect(bad.status).toBe(403);
+    expect(JSON.parse(bad.body)).toEqual({ error: 'forbidden' });
+
+    const ok = await fetchText(`${running.url}/healthz`, { Host: `127.0.0.1:${running.port}` });
+    expect(ok.status).toBe(200);
+  });
+
+  it('emits Vary: Origin even when request Origin does not match corsOrigin', async () => {
+    const stream = new DashboardStream({
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+    });
+    const running = await startDashboardServer(stream, {
+      host: '127.0.0.1',
+      port: 0,
+      corsOrigin: 'https://allowed.example.com',
+      keepaliveMs: 0,
+    });
+    servers.push(running);
+
+    const res = await fetchText(`${running.url}/healthz`, {
+      Origin: 'https://other.example.com',
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers['vary']).toBe('Origin');
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('disconnects a stalled SSE client whose buffer exceeds maxClientBufferBytes', async () => {
+    let currentState: GhWatcherState = { watchers: [], lastFired: {} };
+    const stream = new DashboardStream({
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => currentState,
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+    });
+    const running = await startDashboardServer(stream, {
+      host: '127.0.0.1',
+      port: 0,
+      keepaliveMs: 0,
+      maxClientBufferBytes: 10,
+    });
+    servers.push(running);
+
+    const closed = await new Promise<boolean>((resolve) => {
+      const socket = createConnection({ host: '127.0.0.1', port: running.port }, () => {
+        socket.write(`GET /events HTTP/1.1\r\nHost: 127.0.0.1:${running.port}\r\n\r\n`);
+      });
+      socket.resume();
+      socket.on('close', () => resolve(true));
+      socket.on('error', () => resolve(true));
+      setTimeout(() => {
+        currentState = { watchers: [], lastFired: {} };
+        void stream.syncNow();
+      }, 20);
+      setTimeout(() => {
+        socket.destroy();
+        resolve(false);
+      }, 1000);
+    });
+    expect(closed).toBe(true);
+  });
+
+  it('does not hang close() when a client leaves request headers unfinished', async () => {
+    const stream = new DashboardStream({
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => ({ watchers: [], lastFired: {} }),
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+    });
+    const running = await startDashboardServer(stream, {
+      host: '127.0.0.1',
+      port: 0,
+      keepaliveMs: 0,
+    });
+
+    const socket = createConnection({ host: '127.0.0.1', port: running.port }, () => {
+      socket.write('GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n');
+    });
+    socket.on('error', () => {});
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const start = Date.now();
+    await running.close();
+    socket.destroy();
+    expect(Date.now() - start).toBeLessThan(2000);
+  });
+
+  it('stops DashboardStream cleanly if server bind fails with EADDRINUSE', async () => {
+    const makeStream = () =>
+      new DashboardStream({
+        now: () => NOW_MS,
+        reconcileIntervalMs: 0,
+        loadState: async () => ({ watchers: [], lastFired: {} }),
+        readWaits: async () => [],
+        watchDir: () => ({ close: () => {} }),
+      });
+
+    const first = await startDashboardServer(makeStream(), {
+      host: '127.0.0.1',
+      port: 0,
+      keepaliveMs: 0,
+    });
+    servers.push(first);
+
+    const secondStream = makeStream();
+    const stopSpy = vi.spyOn(secondStream, 'stop');
+    await expect(
+      startDashboardServer(secondStream, {
+        host: '127.0.0.1',
+        port: first.port,
+        keepaliveMs: 0,
+      }),
+    ).rejects.toThrow();
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not cause a sequence gap for the first SSE client when a second client connects', async () => {
+    let state: GhWatcherState = { watchers: [], lastFired: {} };
+    const stream = new DashboardStream({
+      generation: 'gen-no-gap',
+      now: () => NOW_MS,
+      reconcileIntervalMs: 0,
+      loadState: async () => state,
+      readWaits: async () => [],
+      watchDir: () => ({ close: () => {} }),
+    });
+    const running = await startDashboardServer(stream, {
+      host: '127.0.0.1',
+      port: 0,
+      keepaliveMs: 0,
+    });
+    servers.push(running);
+
+    const received: string[] = [];
+    const req1 = httpRequest(`${running.url}/events`, (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => {
+        received.push(chunk);
+      });
+    });
+    req1.end();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Second client connects and receives a snapshot at sequence 1 without incrementing sequence.
+    const second = await readFirstSseEvent(`${running.url}/events`);
+    expect(second.body).toContain('id: gen-no-gap:1\n');
+
+    state = {
+      watchers: [
+        {
+          name: 'w1',
+          repo: 'octo-org/hello-world',
+          target: { kind: 'pr', number: 42 },
+          triggers: { failure: true, success: true },
+          hook: { kind: 'exec', command: 'echo ok' },
+          intervalSeconds: 30,
+          createdAt: '2026-12-28T09:00:00.000Z',
+        },
+      ],
+      lastFired: {},
+    };
+    await stream.syncNow();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    req1.destroy();
+
+    const joined = received.join('');
+    expect(joined).toContain('id: gen-no-gap:1\n');
+    expect(joined).toContain('id: gen-no-gap:2\n');
+  });
+
+  it('fails with exit code 2 when explicit --token-env variable is unset', async () => {
+    const prevExitCode = process.exitCode;
+    const varName = 'GH_WATCHER_TEST_UNSET_TOKEN_XYZ';
+    delete process.env[varName];
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      process.exitCode = undefined;
+      await runCli(['node', 'gh-watcher', 'dashboard', 'serve', '--token-env', varName]);
+      expect(process.exitCode).toBe(2);
+    } finally {
+      stderrSpy.mockRestore();
+      process.exitCode = prevExitCode;
+    }
   });
 });

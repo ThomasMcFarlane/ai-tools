@@ -229,8 +229,12 @@ function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function record(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  return isRecord(value) ? value : {};
 }
 
 function parseMeta(raw: Record<string, unknown>): RelayMeta {
@@ -279,9 +283,9 @@ export function parseStatusResponse(raw: unknown): StatusResponse {
   const meta = parseMeta(body);
   const response: StatusResponse = {
     ...meta,
-    runs: asArray(body['runs']) as RelayRun[],
-    check_runs: asArray(body['check_runs']) as RelayCheckRun[],
-    statuses: asArray(body['statuses']) as RelayCommitStatus[],
+    runs: asArray(body['runs']).filter(isRecord) as unknown as RelayRun[],
+    check_runs: asArray(body['check_runs']).filter(isRecord) as unknown as RelayCheckRun[],
+    statuses: asArray(body['statuses']).filter(isRecord) as unknown as RelayCommitStatus[],
   };
   const sha = optionalText(body['sha']);
   if (sha !== undefined) {
@@ -295,8 +299,7 @@ function latestItems(list: unknown, single: unknown, timeKeys: string[]): RelayL
   if (items.length === 0 && single !== null && single !== undefined) {
     items.push(single);
   }
-  return items.map((item) => {
-    const entry = record(item);
+  return items.filter(isRecord).map((entry) => {
     const author = entry['author'] ?? entry['user'];
     const result: RelayLatestItem = { id: String(entry['id'] ?? '') };
     const login = typeof author === 'string' ? author : text(record(author)['login']);
@@ -510,16 +513,19 @@ function toRun(run: RelayRun): GhRunInfo {
     url: text(run.html_url),
     headSha: text(run.head_sha),
   };
-  if (run.created_at !== undefined) {
-    info.createdAt = run.created_at;
+  const createdAt = optionalText(run.created_at);
+  if (createdAt !== undefined) {
+    info.createdAt = createdAt;
   }
-  if (run.started_at !== undefined) {
-    info.startedAt = run.started_at;
+  const startedAt = optionalText(run.started_at);
+  if (startedAt !== undefined) {
+    info.startedAt = startedAt;
   }
-  if (run.updated_at !== undefined) {
-    info.updatedAt = run.updated_at;
+  const updatedAt = optionalText(run.updated_at);
+  if (updatedAt !== undefined) {
+    info.updatedAt = updatedAt;
   }
-  if (run.run_attempt !== undefined) {
+  if (run.run_attempt !== undefined && run.run_attempt !== null) {
     info.attempt = Number(run.run_attempt);
   }
   return info;
@@ -530,18 +536,18 @@ function toJob(job: RelayRunJob): GhJobInfo {
     name: text(job.name),
     status: text(job.status),
     conclusion: conclusionOf(job.conclusion),
-    steps: asArray(job.steps).map((raw) => {
-      const step = record(raw);
-      return {
+    steps: asArray(job.steps)
+      .filter(isRecord)
+      .map((step) => ({
         name: text(step['name']),
         number: Number(step['number']),
         status: text(step['status']),
         conclusion: conclusionOf(step['conclusion']),
-      };
-    }),
+      })),
   };
-  if (job.html_url !== undefined && job.html_url.length > 0) {
-    info.url = job.html_url;
+  const htmlUrl = optionalText(job.html_url);
+  if (htmlUrl !== undefined) {
+    info.url = htmlUrl;
   }
   return info;
 }
@@ -550,6 +556,9 @@ function toJob(job: RelayRunJob): GhJobInfo {
 function toCheckRuns(items: RelayCheckRun[]): ExternalCheck[] {
   const latest = new Map<string, { check: ExternalCheck | undefined; at: string; id: number }>();
   for (const item of items) {
+    if (!isRecord(item)) {
+      continue;
+    }
     const source = text(item.app_slug);
     const name = text(item.name);
     const at = text(item.started_at);
@@ -585,6 +594,9 @@ function toCheckRuns(items: RelayCheckRun[]): ExternalCheck[] {
 function toStatuses(items: RelayCommitStatus[]): ExternalCheck[] {
   const latest = new Map<string, { check: ExternalCheck; at: string; id: number }>();
   for (const item of items) {
+    if (!isRecord(item)) {
+      continue;
+    }
     const name = text(item.context);
     const at = text(item.updated_at);
     const id = Number(item.id);
@@ -636,7 +648,9 @@ function failedStepsOf(runs: RelayRun[], infos: GhRunInfo[]): FailedStep[] {
       continue;
     }
     const source = findRunSource(runs, info);
-    for (const job of asArray(source?.jobs).map((raw) => toJob(raw as RelayRunJob))) {
+    for (const job of asArray(source?.jobs)
+      .filter(isRecord)
+      .map((raw) => toJob(raw as unknown as RelayRunJob))) {
       if (!isFailureish(job.conclusion)) {
         continue;
       }
@@ -668,14 +682,22 @@ function failedStepsOf(runs: RelayRun[], infos: GhRunInfo[]): FailedStep[] {
 /** Jobs of each run in the snapshot, by run id (empty list when the relay sent none). */
 export function jobsByRun(snapshot: StatusResponse): Map<number, GhJobInfo[]> {
   const best = new Map<number, { attempt: number; jobs: GhJobInfo[] }>();
-  for (const run of snapshot.runs) {
-    const id = Number(run.id);
-    const attempt = run.run_attempt !== undefined ? Number(run.run_attempt) : 0;
+  for (const run of asArray(snapshot.runs)) {
+    if (!isRecord(run)) {
+      continue;
+    }
+    const id = Number(run['id']);
+    const attempt =
+      run['run_attempt'] !== undefined && run['run_attempt'] !== null
+        ? Number(run['run_attempt'])
+        : 0;
     const current = best.get(id);
     if (current === undefined || attempt > current.attempt) {
       best.set(id, {
         attempt,
-        jobs: asArray(run.jobs).map((raw) => toJob(raw as RelayRunJob)),
+        jobs: asArray(run['jobs'])
+          .filter(isRecord)
+          .map((raw) => toJob(raw as unknown as RelayRunJob)),
       });
     }
   }
@@ -693,10 +715,9 @@ export function snapshotToReport(
   snapshot: StatusResponse,
   now: () => Date = () => new Date(),
 ): CheckReport {
+  const validRuns = asArray(snapshot.runs).filter(isRecord) as unknown as RelayRun[];
   const sourceRuns =
-    target.kind === 'run'
-      ? snapshot.runs.filter((run) => Number(run.id) === target.runId)
-      : snapshot.runs;
+    target.kind === 'run' ? validRuns.filter((run) => Number(run.id) === target.runId) : validRuns;
   const runs =
     target.kind === 'run'
       ? latestPerRun(sourceRuns.map((run) => toRun(run)))
@@ -704,7 +725,10 @@ export function snapshotToReport(
   const checks =
     target.kind === 'run'
       ? []
-      : [...toCheckRuns(snapshot.check_runs), ...toStatuses(snapshot.statuses)];
+      : [
+          ...toCheckRuns(asArray(snapshot.check_runs) as RelayCheckRun[]),
+          ...toStatuses(asArray(snapshot.statuses) as RelayCommitStatus[]),
+        ];
   let state = aggregateState(runs, checks);
   // A first fetch not done, or stale data, is never final: keep waiting, never report success.
   if (
@@ -759,6 +783,8 @@ export interface RelayConfig {
   deadline: number;
   /** Optional signal to cancel in-flight requests and back-off sleeps cleanly. */
   signal?: AbortSignal;
+  /** Optional callback invoked on each failed request before retrying. */
+  onError?: (failure: RelayFailure) => void;
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -966,6 +992,11 @@ export class RelaySession {
                 `relay connection failed at ${baseUrl}: ${connectionDetail(error)}`,
               );
         this.log(`gh-watcher: ERROR ${failure.message}`);
+        try {
+          this.config.onError?.(failure);
+        } catch {
+          // Ignore observer errors so relay retry behaviour is unaffected.
+        }
         const remaining = this.config.deadline - this.clock();
         if (remaining <= 0) {
           throw new RelayUnreachableError(baseUrl, failure.message, failure.kind);

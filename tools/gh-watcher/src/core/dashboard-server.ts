@@ -8,6 +8,7 @@ export const DEFAULT_DASHBOARD_PORT = 7788;
 export const DEFAULT_DASHBOARD_TOKEN_ENV = 'GH_WATCHER_DASHBOARD_TOKEN';
 export const DEFAULT_MAX_SSE_CLIENTS = 32;
 export const DEFAULT_KEEPALIVE_MS = 15_000;
+export const DEFAULT_MAX_CLIENT_BUFFER_BYTES = 256 * 1024;
 
 export interface DashboardServerOptions {
   host?: string;
@@ -16,6 +17,7 @@ export interface DashboardServerOptions {
   corsOrigin?: string;
   maxClients?: number;
   keepaliveMs?: number;
+  maxClientBufferBytes?: number;
 }
 
 export interface RunningDashboardServer {
@@ -34,6 +36,53 @@ export function isLoopbackHost(host: string): boolean {
     normalized === '[::1]' ||
     normalized === 'localhost'
   );
+}
+
+export function isAllowedLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (hostHeader === undefined) {
+    return false;
+  }
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  let hostname: string;
+  let portPart: string | undefined;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx === -1) {
+      return false;
+    }
+    hostname = trimmed.slice(0, closeIdx + 1);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) {
+        return false;
+      }
+      portPart = rest.slice(1);
+    }
+  } else {
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx !== -1) {
+      if (trimmed.indexOf(':', colonIdx + 1) !== -1) {
+        return false;
+      }
+      hostname = trimmed.slice(0, colonIdx);
+      portPart = trimmed.slice(colonIdx + 1);
+    } else {
+      hostname = trimmed;
+    }
+  }
+  if (portPart !== undefined) {
+    if (!/^\d{1,5}$/.test(portPart)) {
+      return false;
+    }
+    const portNum = Number.parseInt(portPart, 10);
+    if (portNum < 0 || portNum > 65535) {
+      return false;
+    }
+  }
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 }
 
 function sha256(value: string): Buffer {
@@ -70,6 +119,7 @@ export async function startDashboardServer(
       : undefined;
   const maxClients = options.maxClients ?? DEFAULT_MAX_SSE_CLIENTS;
   const keepaliveMs = options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
+  const maxClientBufferBytes = options.maxClientBufferBytes ?? DEFAULT_MAX_CLIENT_BUFFER_BYTES;
 
   if (!isLoopbackHost(host) && authToken === undefined) {
     throw new Error(
@@ -83,15 +133,37 @@ export async function startDashboardServer(
   await stream.start();
 
   const clients = new Set<ServerResponse>();
+  const evictClient = (res: ServerResponse): void => {
+    clients.delete(res);
+    try {
+      res.destroy();
+    } catch {
+      // Ignore destroy errors.
+    }
+  };
+  const writeToClient = (res: ServerResponse, chunk: string): void => {
+    if (
+      res.destroyed ||
+      res.writableEnded ||
+      res.writableLength + Buffer.byteLength(chunk, 'utf8') > maxClientBufferBytes
+    ) {
+      evictClient(res);
+      return;
+    }
+    try {
+      const ok = res.write(chunk);
+      if (!ok && res.writableLength > maxClientBufferBytes) {
+        evictClient(res);
+      }
+    } catch {
+      evictClient(res);
+    }
+  };
+
   const unsubscribe = stream.subscribe((message) => {
     const frame = formatSseEvent(message);
     for (const res of clients) {
-      try {
-        res.write(frame);
-      } catch {
-        clients.delete(res);
-        res.end();
-      }
+      writeToClient(res, frame);
     }
   });
 
@@ -99,12 +171,7 @@ export async function startDashboardServer(
     keepaliveMs > 0
       ? setInterval(() => {
           for (const res of clients) {
-            try {
-              res.write(': keepalive\n\n');
-            } catch {
-              clients.delete(res);
-              res.end();
-            }
+            writeToClient(res, ': keepalive\n\n');
           }
         }, keepaliveMs)
       : undefined;
@@ -113,21 +180,38 @@ export async function startDashboardServer(
   const applyCommonHeaders = (req: IncomingMessage, res: ServerResponse): void => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
-    if (corsOrigin !== undefined && req.headers.origin === corsOrigin) {
-      res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+    if (corsOrigin !== undefined) {
       res.setHeader('Vary', 'Origin');
-      if (authToken !== undefined) {
-        res.setHeader('Access-Control-Allow-Headers', 'Authorization, Last-Event-ID');
-      } else {
-        res.setHeader('Access-Control-Allow-Headers', 'Last-Event-ID');
+      if (req.headers.origin === corsOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+        if (authToken !== undefined) {
+          res.setHeader('Access-Control-Allow-Headers', 'Authorization, Last-Event-ID');
+        } else {
+          res.setHeader('Access-Control-Allow-Headers', 'Last-Event-ID');
+        }
       }
     }
   };
 
   const server = createServer((req, res) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    const pathname = url.pathname;
     applyCommonHeaders(req, res);
+
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'bad_request' }));
+      return;
+    }
+
+    if (authToken === undefined && !isAllowedLoopbackHostHeader(req.headers.host)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'forbidden' }));
+      return;
+    }
+
+    const pathname = url.pathname;
 
     if (req.method === 'OPTIONS' && corsOrigin !== undefined && req.headers.origin === corsOrigin) {
       res.writeHead(204);
@@ -183,30 +267,41 @@ export async function startDashboardServer(
 
     // Always send a full snapshot on initial connect and on any reconnect (including Last-Event-ID).
     const snapshot = stream.snapshot();
-    res.write(formatSseEvent(snapshot));
     clients.add(res);
-
     const cleanup = (): void => {
       clients.delete(res);
     };
+    const onError = (): void => {
+      evictClient(res);
+    };
     req.on('close', cleanup);
     res.on('close', cleanup);
-    res.on('error', cleanup);
+    res.on('error', onError);
+    writeToClient(res, formatSseEvent(snapshot));
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error): void => {
-      server.removeListener('listening', onListening);
-      reject(error);
-    };
-    const onListening = (): void => {
-      server.removeListener('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, host);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        server.removeListener('listening', onListening);
+        reject(error);
+      };
+      const onListening = (): void => {
+        server.removeListener('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, host);
+    });
+  } catch (error) {
+    unsubscribe();
+    if (keepaliveTimer !== undefined) {
+      clearInterval(keepaliveTimer);
+    }
+    await stream.stop().catch(() => {});
+    throw error;
+  }
 
   const address = server.address();
   const actualPort = typeof address === 'object' && address !== null ? address.port : port;
@@ -220,14 +315,22 @@ export async function startDashboardServer(
     }
     for (const res of clients) {
       try {
-        res.end();
+        res.destroy();
       } catch {
         // Ignore close errors.
       }
     }
     clients.clear();
     await new Promise<void>((resolve) => {
-      server.close(() => resolve());
+      server.closeIdleConnections?.();
+      const forceTimer = setTimeout(() => {
+        server.closeAllConnections?.();
+      }, 250);
+      forceTimer.unref?.();
+      server.close(() => {
+        clearTimeout(forceTimer);
+        resolve();
+      });
     });
     await stream.stop();
   };

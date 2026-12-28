@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { watch as fsWatch, type FSWatcher } from 'node:fs';
 import {
   isAbortError,
@@ -52,6 +52,9 @@ export const DASHBOARD_SCHEMA_VERSION = 1 as const;
 export const DASHBOARD_LONG_POLL_SECONDS = 25;
 export const DASHBOARD_RECONCILE_INTERVAL_MS = 10_000;
 export const DASHBOARD_DEBOUNCE_MS = 50;
+export const DASHBOARD_DEBOUNCE_MAX_WAIT_MS = 250;
+const LOOP_RETRY_BASE_MS = 1_000;
+const LOOP_RETRY_MAX_MS = 30_000;
 
 export interface DashboardRelayClient {
   status(
@@ -86,6 +89,7 @@ export interface DashboardStreamOptions {
   generation?: string;
   reconcileIntervalMs?: number;
   debounceMs?: number;
+  debounceMaxWaitMs?: number;
   waitSeconds?: number;
   loadState?: () => Promise<GhWatcherState>;
   readWaits?: (dir: string) => Promise<ClassifiedWait[]>;
@@ -93,6 +97,7 @@ export interface DashboardStreamOptions {
   createRelay?: (config: {
     baseUrl: string | undefined;
     signal: AbortSignal;
+    onError?: (error: unknown) => void;
   }) => DashboardRelayClient;
 }
 
@@ -102,10 +107,69 @@ export function sanitizeExternalUrl(raw: string | undefined): string | undefined
   }
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === 'https:' ? parsed.toString() : undefined;
+    if (parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return undefined;
+    }
+    return parsed.toString();
   } catch {
     return undefined;
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidWatchTarget(value: unknown): value is WatchTarget {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  switch (value['kind']) {
+    case 'pr':
+      return typeof value['number'] === 'number' && Number.isFinite(value['number']);
+    case 'branch':
+      return typeof value['branch'] === 'string' && value['branch'].length > 0;
+    case 'commit':
+      return typeof value['sha'] === 'string' && value['sha'].length > 0;
+    case 'run':
+      return typeof value['runId'] === 'number' && Number.isFinite(value['runId']);
+    default:
+      return false;
+  }
+}
+
+function isValidWatchSpec(value: unknown): boolean {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  return (
+    typeof value['repo'] === 'string' &&
+    value['repo'].length > 0 &&
+    typeof value['name'] === 'string' &&
+    value['name'].length > 0 &&
+    isValidWatchTarget(value['target'])
+  );
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export function makeRowKey(repo: string, target: WatchTarget): string {
@@ -241,35 +305,51 @@ function classifyExternalCheckItemState(check: ExternalCheck): DashboardCheckIte
 }
 
 function mapJobs(jobs: GhJobInfo[] | undefined): DashboardCheckJob[] | undefined {
-  if (jobs === undefined || jobs.length === 0) {
+  if (!Array.isArray(jobs) || jobs.length === 0) {
     return undefined;
   }
-  return jobs.map((job, idx) => {
-    const state = classifyCheckItemState(job.status, job.conclusion);
-    const url = sanitizeExternalUrl(job.url);
-    const steps: DashboardCheckStep[] | undefined =
-      job.steps !== undefined && job.steps.length > 0
-        ? job.steps.map((step) => ({
-            name: step.name,
-            state: classifyCheckItemState(step.status ?? 'completed', step.conclusion),
-          }))
-        : undefined;
+  const result: DashboardCheckJob[] = [];
+  for (let idx = 0; idx < jobs.length; idx += 1) {
+    const job = jobs[idx];
+    if (!isPlainObject(job) || typeof job.name !== 'string') {
+      continue;
+    }
+    const status = typeof job.status === 'string' ? job.status : 'completed';
+    const conclusion = typeof job.conclusion === 'string' ? job.conclusion : null;
+    const state = classifyCheckItemState(status, conclusion);
+    const url = typeof job.url === 'string' ? sanitizeExternalUrl(job.url) : undefined;
+    const steps: DashboardCheckStep[] = [];
+    if (Array.isArray(job.steps)) {
+      for (const step of job.steps) {
+        if (!isPlainObject(step) || typeof step.name !== 'string') {
+          continue;
+        }
+        steps.push({
+          name: step.name,
+          state: classifyCheckItemState(
+            typeof step.status === 'string' ? step.status : 'completed',
+            typeof step.conclusion === 'string' ? step.conclusion : null,
+          ),
+        });
+      }
+    }
     const item: DashboardCheckJob = {
       id: `${idx}:${job.name}`,
       name: job.name,
       state,
     };
-    if (job.conclusion !== null) {
-      item.conclusion = job.conclusion;
+    if (conclusion !== null) {
+      item.conclusion = conclusion;
     }
     if (url !== undefined) {
       item.url = url;
     }
-    if (steps !== undefined) {
+    if (steps.length > 0) {
       item.steps = steps;
     }
-    return item;
-  });
+    result.push(item);
+  }
+  return result.length > 0 ? result : undefined;
 }
 
 function emptyCounts(): DashboardCheckCounts {
@@ -305,55 +385,62 @@ function aggregateChecksState(counts: DashboardCheckCounts, total: number): Dash
 }
 
 function buildPrInfo(pr: PrStatusResponse | undefined): DashboardPrInfo | null {
-  if (pr === undefined || pr.state === 'none' || pr.pr === undefined) {
+  if (pr === undefined || !isPlainObject(pr) || pr.state === 'none' || pr.pr === undefined) {
     return null;
   }
   const reviews: DashboardReview[] = [];
-  for (const raw of pr.reviews) {
-    const state = normalizeReviewState(raw.state);
-    if (state === undefined) {
-      continue;
+  if (Array.isArray(pr.reviews)) {
+    for (const raw of pr.reviews) {
+      if (!isPlainObject(raw)) {
+        continue;
+      }
+      const state = normalizeReviewState(typeof raw.state === 'string' ? raw.state : undefined);
+      if (state === undefined) {
+        continue;
+      }
+      const review: DashboardReview = {
+        author: typeof raw.author === 'string' ? raw.author : '',
+        state,
+      };
+      if (typeof raw.at === 'string' && raw.at.length > 0) {
+        review.submittedAt = raw.at;
+      }
+      const url = typeof raw.url === 'string' ? sanitizeExternalUrl(raw.url) : undefined;
+      if (url !== undefined) {
+        review.url = url;
+      }
+      reviews.push(review);
     }
-    const review: DashboardReview = {
-      author: raw.author ?? '',
-      state,
-    };
-    if (raw.at !== undefined && raw.at.length > 0) {
-      review.submittedAt = raw.at;
-    }
-    const url = sanitizeExternalUrl(raw.url);
-    if (url !== undefined) {
-      review.url = url;
-    }
-    reviews.push(review);
   }
   const info: DashboardPrInfo = {
     number: pr.pr,
-    reviewDecision: normalizeReviewDecision(pr.review_decision),
+    reviewDecision: normalizeReviewDecision(
+      typeof pr.review_decision === 'string' ? pr.review_decision : null,
+    ),
     reviews,
   };
-  if (pr.title.length > 0) {
+  if (typeof pr.title === 'string' && pr.title.length > 0) {
     info.title = pr.title;
   }
-  const url = sanitizeExternalUrl(pr.url);
+  const url = typeof pr.url === 'string' ? sanitizeExternalUrl(pr.url) : undefined;
   if (url !== undefined) {
     info.url = url;
   }
-  if (pr.head_ref.length > 0) {
+  if (typeof pr.head_ref === 'string' && pr.head_ref.length > 0) {
     info.headRef = pr.head_ref;
   }
-  if (pr.head_sha.length > 0) {
+  if (typeof pr.head_sha === 'string' && pr.head_sha.length > 0) {
     info.headSha = pr.head_sha;
   }
-  if (pr.truncated) {
+  if (pr.truncated === true) {
     info.reviewsTruncated = true;
   }
-  if (pr.state === 'merged' && pr.merged_at !== undefined) {
+  if (pr.state === 'merged' && typeof pr.merged_at === 'string' && pr.merged_at.length > 0) {
     const merged: NonNullable<DashboardPrInfo['merged']> = { at: pr.merged_at };
-    if (pr.merge_commit_sha !== undefined) {
+    if (typeof pr.merge_commit_sha === 'string' && pr.merge_commit_sha.length > 0) {
       merged.sha = pr.merge_commit_sha;
     }
-    if (pr.merged_by !== undefined) {
+    if (typeof pr.merged_by === 'string' && pr.merged_by.length > 0) {
       merged.by = pr.merged_by;
     }
     info.merged = merged;
@@ -368,8 +455,15 @@ function buildChecks(
   status: StatusResponse | undefined,
   now: () => number,
 ): DashboardChecks {
+  const prHeadSha =
+    pr !== undefined &&
+    pr.state !== 'none' &&
+    typeof pr.head_sha === 'string' &&
+    pr.head_sha.length > 0
+      ? pr.head_sha.toLowerCase()
+      : undefined;
   if (status === undefined) {
-    if (pr !== undefined && pr.state !== 'none' && pr.head_sha.length > 0) {
+    if (prHeadSha !== undefined) {
       return {
         state: 'unverified',
         counts: emptyCounts(),
@@ -383,12 +477,8 @@ function buildChecks(
     };
   }
 
-  const prHeadSha =
-    pr !== undefined && pr.state !== 'none' && pr.head_sha.length > 0
-      ? pr.head_sha.toLowerCase()
-      : undefined;
   const statusSha =
-    status.sha !== undefined && status.sha.length > 0 ? status.sha.toLowerCase() : undefined;
+    typeof status.sha === 'string' && status.sha.length > 0 ? status.sha.toLowerCase() : undefined;
   if (prHeadSha !== undefined && statusSha !== prHeadSha) {
     return {
       state: 'unverified',
@@ -458,8 +548,12 @@ function toWorkflowCheckItem(run: GhRunInfo, jobs: GhJobInfo[] | undefined): Das
 
 function toExternalCheckItem(check: ExternalCheck): DashboardCheckItem {
   const state = classifyExternalCheckItemState(check);
+  const sourceHash =
+    check.source.length > 0
+      ? createHash('sha256').update(check.source, 'utf8').digest('hex').slice(0, 12)
+      : 'unknown';
   const item: DashboardCheckItem = {
-    id: `${check.kind}:${check.source}:${check.name}`,
+    id: `${check.kind}:${check.name}:${sourceHash}`,
     kind: check.kind === 'status' ? 'status' : 'check',
     name: check.name,
     state,
@@ -609,6 +703,7 @@ export class DashboardStream {
   private readonly now: () => number;
   private readonly reconcileIntervalMs: number;
   private readonly debounceMs: number;
+  private readonly debounceMaxWaitMs: number;
   private readonly waitSeconds: number;
   private readonly loadStateFn: () => Promise<GhWatcherState>;
   private readonly readWaitsFn: (dir: string) => Promise<ClassifiedWait[]>;
@@ -616,6 +711,7 @@ export class DashboardStream {
   private readonly createRelayFn: (config: {
     baseUrl: string | undefined;
     signal: AbortSignal;
+    onError?: (error: unknown) => void;
   }) => DashboardRelayClient;
 
   private readonly entries = new Map<string, RowEntry>();
@@ -623,6 +719,7 @@ export class DashboardStream {
   private readonly watchers: DirectoryWatcherHandle[] = [];
   private reconcileTimer: ReturnType<typeof setInterval> | undefined;
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  private debounceMaxTimer: ReturnType<typeof setTimeout> | undefined;
   private started = false;
   private stopped = false;
   private syncPromise: Promise<void> | undefined;
@@ -639,16 +736,18 @@ export class DashboardStream {
     this.now = options.now ?? Date.now;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? DASHBOARD_RECONCILE_INTERVAL_MS;
     this.debounceMs = options.debounceMs ?? DASHBOARD_DEBOUNCE_MS;
+    this.debounceMaxWaitMs = options.debounceMaxWaitMs ?? DASHBOARD_DEBOUNCE_MAX_WAIT_MS;
     this.waitSeconds = options.waitSeconds ?? DASHBOARD_LONG_POLL_SECONDS;
-    this.loadStateFn = options.loadState ?? loadState;
+    this.loadStateFn = options.loadState ?? (() => loadState(this.stateDirPath));
     this.readWaitsFn = options.readWaits ?? ((dir) => defaultReadWaits({ dir, now: this.now }));
     this.watchDirFn = options.watchDir ?? defaultWatchDir;
     this.createRelayFn =
       options.createRelay ??
-      (({ baseUrl, signal }) =>
+      (({ baseUrl, signal, onError }) =>
         new RelaySession({
           baseUrl,
           signal,
+          onError,
           now: this.now,
           deadline: Number.POSITIVE_INFINITY,
           log: () => {
@@ -665,10 +764,8 @@ export class DashboardStream {
   }
 
   snapshot(): DashboardSnapshot {
-    this.sequence += 1;
     const rows = this.buildAllRows();
     const source = this.computeGlobalSource(rows);
-    this.lastGlobalSource = source;
     return {
       schemaVersion: DASHBOARD_SCHEMA_VERSION,
       type: 'snapshot',
@@ -698,7 +795,10 @@ export class DashboardStream {
       }
     }
     await this.syncLocalState(false);
-    return this.snapshot();
+    this.sequence = Math.max(1, this.sequence);
+    const snap = this.snapshot();
+    this.lastGlobalSource = snap.source;
+    return snap;
   }
 
   /** Perform a one-shot local + single-probe relay snapshot without starting background watchers. */
@@ -711,7 +811,10 @@ export class DashboardStream {
       }
     }
     await Promise.all(probes);
-    return this.snapshot();
+    this.sequence += 1;
+    const snap = this.snapshot();
+    this.lastGlobalSource = snap.source;
+    return snap;
   }
 
   async stop(): Promise<void> {
@@ -723,6 +826,10 @@ export class DashboardStream {
     if (this.debounceTimer !== undefined) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
+    }
+    if (this.debounceMaxTimer !== undefined) {
+      clearTimeout(this.debounceMaxTimer);
+      this.debounceMaxTimer = undefined;
     }
     for (const watcher of this.watchers) {
       watcher.close();
@@ -740,22 +847,46 @@ export class DashboardStream {
     await this.syncLocalState(true);
   }
 
+  private flushScheduledSync(): void {
+    if (this.debounceTimer !== undefined) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
+    if (this.debounceMaxTimer !== undefined) {
+      clearTimeout(this.debounceMaxTimer);
+      this.debounceMaxTimer = undefined;
+    }
+    if (this.stopped) {
+      return;
+    }
+    void this.syncLocalState(true).catch(() => {
+      // Errors are isolated inside syncLocalState; guard against unhandled rejections.
+    });
+  }
+
   private scheduleSync(): void {
     if (this.stopped) {
       return;
     }
     if (this.debounceMs <= 0) {
-      void this.syncLocalState(true);
+      void this.syncLocalState(true).catch(() => {
+        // Guard against unhandled rejections during background sync.
+      });
       return;
     }
     if (this.debounceTimer !== undefined) {
       clearTimeout(this.debounceTimer);
     }
     this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = undefined;
-      void this.syncLocalState(true);
+      this.flushScheduledSync();
     }, this.debounceMs);
     this.debounceTimer.unref?.();
+    if (this.debounceMaxWaitMs > 0 && this.debounceMaxTimer === undefined) {
+      this.debounceMaxTimer = setTimeout(() => {
+        this.flushScheduledSync();
+      }, this.debounceMaxWaitMs);
+      this.debounceMaxTimer.unref?.();
+    }
   }
 
   private async syncLocalState(emitDeltas: boolean, startSubscriptions = true): Promise<void> {
@@ -791,29 +922,43 @@ export class DashboardStream {
       { repo: string; target: WatchTarget; saved: boolean; watchNames: string[]; waits: WaitView[] }
     >();
 
-    for (const spec of state.watchers) {
-      if (this.repoFilter !== undefined && spec.repo !== this.repoFilter) {
-        continue;
-      }
-      const key = makeRowKey(spec.repo, spec.target);
-      const existing = merged.get(key);
-      if (existing === undefined) {
-        merged.set(key, {
-          repo: spec.repo,
-          target: spec.target,
-          saved: true,
-          watchNames: [spec.name],
-          waits: [],
-        });
-      } else {
-        existing.saved = true;
-        if (!existing.watchNames.includes(spec.name)) {
-          existing.watchNames.push(spec.name);
+    if (Array.isArray(state?.watchers)) {
+      for (const spec of state.watchers) {
+        if (!isValidWatchSpec(spec)) {
+          continue;
+        }
+        if (this.repoFilter !== undefined && spec.repo !== this.repoFilter) {
+          continue;
+        }
+        const key = makeRowKey(spec.repo, spec.target);
+        const existing = merged.get(key);
+        if (existing === undefined) {
+          merged.set(key, {
+            repo: spec.repo,
+            target: spec.target,
+            saved: true,
+            watchNames: [spec.name],
+            waits: [],
+          });
+        } else {
+          existing.saved = true;
+          if (!existing.watchNames.includes(spec.name)) {
+            existing.watchNames.push(spec.name);
+          }
         }
       }
     }
 
     for (const classified of waits) {
+      if (
+        !isPlainObject(classified) ||
+        !isPlainObject(classified.record) ||
+        typeof classified.record.repo !== 'string' ||
+        classified.record.repo.length === 0 ||
+        !isValidWatchTarget(classified.record.target)
+      ) {
+        continue;
+      }
       const { record, phase } = classified;
       if (this.repoFilter !== undefined && record.repo !== this.repoFilter) {
         continue;
@@ -928,10 +1073,24 @@ export class DashboardStream {
   private startEntrySubscription(entry: RowEntry): void {
     const controller = new AbortController();
     entry.controller = controller;
-    const relay = this.createRelayFn({ baseUrl: this.eventsUrl, signal: controller.signal });
-    void this.runStatusLoop(entry, relay, controller.signal);
+    const relay = this.createRelayFn({
+      baseUrl: this.eventsUrl,
+      signal: controller.signal,
+      onError: () => {
+        if (controller.signal.aborted || this.stopped || this.entries.get(entry.rowKey) !== entry) {
+          return;
+        }
+        entry.statusFailed = true;
+        this.safeEmitIfChanged(entry);
+      },
+    });
+    void this.runStatusLoop(entry, relay, controller.signal).catch(() => {
+      // Errors are isolated inside the loop.
+    });
     if (hasPrChannel(entry.target)) {
-      void this.runPrLoop(entry, relay, controller.signal);
+      void this.runPrLoop(entry, relay, controller.signal).catch(() => {
+        // Errors are isolated inside the loop.
+      });
     }
   }
 
@@ -942,6 +1101,7 @@ export class DashboardStream {
   ): Promise<void> {
     let after = 0;
     let first = true;
+    let retryDelayMs = LOOP_RETRY_BASE_MS;
     while (!signal.aborted && !this.stopped && this.entries.get(entry.rowKey) === entry) {
       try {
         const res = await relay.status(
@@ -955,23 +1115,33 @@ export class DashboardStream {
           return;
         }
         first = false;
+        retryDelayMs = LOOP_RETRY_BASE_MS;
         if (res.bootChanged === true || res.rev < after) {
           after = 0;
         }
         const unchanged = res.changed === false && res.rev === after && entry.status !== undefined;
-        entry.statusFailed = false;
         if (!unchanged) {
+          const candidate: RowEntry = { ...entry, status: res, statusFailed: false };
+          this.buildRow(candidate);
           entry.status = res;
+          entry.statusFailed = false;
           after = res.rev;
-          this.emitIfChanged(entry);
+          this.safeEmitIfChanged(entry);
+        } else if (entry.statusFailed) {
+          entry.statusFailed = false;
+          this.safeEmitIfChanged(entry);
         }
       } catch (error) {
         if (signal.aborted || this.stopped || isAbortError(error)) {
           return;
         }
         entry.statusFailed = true;
-        this.emitIfChanged(entry);
-        return;
+        this.safeEmitIfChanged(entry);
+        if (error instanceof RelayNotConfiguredError) {
+          return;
+        }
+        await abortableSleep(retryDelayMs, signal);
+        retryDelayMs = Math.min(retryDelayMs * 2, LOOP_RETRY_MAX_MS);
       }
     }
   }
@@ -987,6 +1157,7 @@ export class DashboardStream {
         : { branch: (entry.target as { kind: 'branch'; branch: string }).branch };
     let after = 0;
     let first = true;
+    let retryDelayMs = LOOP_RETRY_BASE_MS;
     while (!signal.aborted && !this.stopped && this.entries.get(entry.rowKey) === entry) {
       try {
         const res = await relay.prStatus(entry.repo, prTarget, after, first ? 0 : this.waitSeconds);
@@ -994,23 +1165,33 @@ export class DashboardStream {
           return;
         }
         first = false;
+        retryDelayMs = LOOP_RETRY_BASE_MS;
         if (res.bootChanged === true || res.rev < after) {
           after = 0;
         }
         const unchanged = res.changed === false && res.rev === after && entry.pr !== undefined;
-        entry.prFailed = false;
         if (!unchanged) {
+          const candidate: RowEntry = { ...entry, pr: res, prFailed: false };
+          this.buildRow(candidate);
           entry.pr = res;
+          entry.prFailed = false;
           after = res.rev;
-          this.emitIfChanged(entry);
+          this.safeEmitIfChanged(entry);
+        } else if (entry.prFailed) {
+          entry.prFailed = false;
+          this.safeEmitIfChanged(entry);
         }
       } catch (error) {
         if (signal.aborted || this.stopped || isAbortError(error)) {
           return;
         }
         entry.prFailed = true;
-        this.emitIfChanged(entry);
-        return;
+        this.safeEmitIfChanged(entry);
+        if (error instanceof RelayNotConfiguredError) {
+          return;
+        }
+        await abortableSleep(retryDelayMs, signal);
+        retryDelayMs = Math.min(retryDelayMs * 2, LOOP_RETRY_MAX_MS);
       }
     }
   }
@@ -1075,6 +1256,14 @@ export class DashboardStream {
       acc = mergeSourceHealth(acc, rows[i]!.source);
     }
     return acc;
+  }
+
+  private safeEmitIfChanged(entry: RowEntry): void {
+    try {
+      this.emitIfChanged(entry);
+    } catch {
+      // Never allow background emit errors to become unhandled rejections.
+    }
   }
 
   private emitIfChanged(entry: RowEntry): void {
