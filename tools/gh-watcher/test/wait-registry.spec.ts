@@ -1,6 +1,8 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { run } from '../src/cli/index.js';
 import {
@@ -13,10 +15,14 @@ import {
   startWait,
   toPublicWait,
   waitsDir,
+  withWaitSignals,
+  type WaitHandle,
   type WaitProcessIdentity,
   type WaitRecord,
 } from '../src/index.js';
 import { fakeRelay, prStatus, REPO, run as runJson, SHA, snapshot } from './relay-fakes.js';
+
+const execFileAsync = promisify(execFile);
 
 let stateRoot: string;
 let previousStateDir: string | undefined;
@@ -279,6 +285,197 @@ describe('wait-registry core', () => {
     expect(view).not.toHaveProperty('target');
     expect(view.matchedKind).toBe('changes_requested');
     expect(view.kinds).toEqual(['review', 'merged']);
+  });
+
+  it('skips records with malformed optional fields in readWaits and pruneWaits without crashing', async () => {
+    const start = Date.parse('2026-12-28T10:00:00.000Z');
+    const dir = waitsDir();
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const badRecord = {
+      v: 1,
+      id: 'bad-optional',
+      mode: 'checks',
+      repo: REPO,
+      target: { kind: 'pr', number: 1 },
+      phase: 'finished',
+      startedAt: '2026-12-28T10:00:00.000Z',
+      heartbeatAt: '2026-12-28T10:00:00.000Z',
+      leaseExpiresAt: '2026-12-28T10:00:00.000Z',
+      endedAt: { toString: 1, valueOf: 1 },
+      outcome: 'success',
+      process: HOST_A,
+    };
+    await writeFile(join(dir, 'bad-optional.json'), JSON.stringify(badRecord), 'utf8');
+
+    const waits = await readWaits({
+      now: () => start,
+      currentIdentity: HOST_A,
+      isProcessAlive: () => true,
+    });
+    expect(waits).toEqual([]);
+
+    const removed = await pruneWaits({
+      now: () => start + WAIT_RETENTION_TTL_MS + 1_000,
+      currentIdentity: HOST_A,
+      isProcessAlive: () => true,
+    });
+    expect(removed).toBe(0);
+  });
+
+  it('skips symlinks and FIFOs without hanging', async () => {
+    const dir = waitsDir();
+    const handle = await startWait(
+      { id: 'regular', mode: 'checks', repo: REPO, target: { kind: 'pr', number: 5 } },
+      { processIdentity: HOST_A, autoHeartbeat: false, pruneOnStart: false },
+    );
+    handle.dispose();
+
+    const outside = join(stateRoot, 'outside.json');
+    await writeFile(
+      outside,
+      JSON.stringify({
+        v: 1,
+        id: 'linked',
+        mode: 'checks',
+        repo: REPO,
+        target: { kind: 'pr', number: 6 },
+        phase: 'active',
+        startedAt: '2026-12-28T10:00:00.000Z',
+        heartbeatAt: '2026-12-28T10:00:00.000Z',
+        leaseExpiresAt: '2099-12-28T10:00:00.000Z',
+        process: HOST_A,
+      }),
+      'utf8',
+    );
+    await symlink(outside, join(dir, 'linked.json'));
+
+    try {
+      await execFileAsync('mkfifo', [join(dir, 'fifo.json')]);
+    } catch {
+      // mkfifo may be unavailable on non-POSIX hosts.
+    }
+
+    const waits = await readWaits({
+      currentIdentity: HOST_A,
+      isProcessAlive: () => true,
+    });
+    expect(waits.map((entry) => entry.record.id)).toEqual(['regular']);
+    expect(await pruneWaits({ currentIdentity: HOST_A, isProcessAlive: () => true })).toBe(0);
+  });
+
+  it('omits deadlineAt for out-of-range timeoutMs instead of throwing', async () => {
+    const start = Date.parse('2026-12-28T10:00:00.000Z');
+    const handle = await startWait(
+      {
+        id: 'huge-timeout',
+        mode: 'checks',
+        repo: REPO,
+        target: { kind: 'pr', number: 19 },
+        timeoutMs: 9_999_999_999_999 * 3_600_000,
+      },
+      { now: () => start, processIdentity: HOST_A, autoHeartbeat: false, pruneOnStart: false },
+    );
+    handle.dispose();
+
+    const waits = await readWaits({
+      now: () => start,
+      currentIdentity: HOST_A,
+      isProcessAlive: () => true,
+    });
+    expect(waits).toHaveLength(1);
+    expect(waits[0]?.record.deadlineAt).toBeUndefined();
+  });
+
+  it('rejects path traversal ids and ignores mismatched filename/id on read', async () => {
+    const dir = waitsDir();
+    const escaped = await startWait(
+      {
+        id: '../../escaped',
+        mode: 'checks',
+        repo: REPO,
+        target: { kind: 'pr', number: 20 },
+      },
+      { processIdentity: HOST_A, autoHeartbeat: false, pruneOnStart: false },
+    );
+    await escaped.finish('success');
+    expect(await readdir(stateRoot)).not.toContain('escaped.json');
+
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(dir, 'actual-name.json'),
+      JSON.stringify({
+        v: 1,
+        id: 'different-id',
+        mode: 'checks',
+        repo: REPO,
+        target: { kind: 'pr', number: 21 },
+        phase: 'active',
+        startedAt: '2026-12-28T10:00:00.000Z',
+        heartbeatAt: '2026-12-28T10:00:00.000Z',
+        leaseExpiresAt: '2099-12-28T10:00:00.000Z',
+        process: HOST_A,
+      }),
+      'utf8',
+    );
+    const waits = await readWaits({
+      currentIdentity: HOST_A,
+      isProcessAlive: () => true,
+    });
+    expect(waits).toEqual([]);
+  });
+
+  it('normalises since to UTC ISO and drops invalid kinds, outcome, and matchedKind in WaitView', () => {
+    const base: WaitRecord = {
+      v: 1,
+      id: 'view-sanitise',
+      mode: 'pr',
+      repo: REPO,
+      target: { kind: 'pr', number: 22 },
+      phase: 'finished',
+      startedAt: '2026-12-28T10:00:00.000Z',
+      heartbeatAt: '2026-12-28T10:00:00.000Z',
+      leaseExpiresAt: '2026-12-28T10:00:00.000Z',
+      since: '2026-12-28T12:00:00+02:00',
+      kinds: ['bogus' as never],
+      outcome: 'bogus' as never,
+      matchedKind: 'evil_kind',
+      process: HOST_A,
+    };
+    const view = toPublicWait(base, 'finished');
+    expect(view.since).toBe('2026-12-28T10:00:00.000Z');
+    expect(view.kinds).toBeUndefined();
+    expect(view.outcome).toBeUndefined();
+    expect(view.matchedKind).toBeUndefined();
+  });
+
+  it('caps stalled finish() inside withWaitSignals and still re-raises the signal', async () => {
+    const stalledHandle: WaitHandle = {
+      id: 'stalled',
+      heartbeat: () => Promise.resolve(),
+      finish: () => new Promise<void>(() => {}),
+      dispose: () => {},
+    };
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    let resolveSignal!: (signal: NodeJS.Signals) => void;
+    const signalDelivered = new Promise<NodeJS.Signals>((resolve) => {
+      resolveSignal = resolve;
+    });
+    killSpy.mockImplementation((_pid, signal) => {
+      resolveSignal(signal as NodeJS.Signals);
+      return true;
+    });
+
+    const start = Date.now();
+    await withWaitSignals(
+      stalledHandle,
+      async () => {
+        process.emit('SIGTERM', 'SIGTERM');
+        const delivered = await signalDelivered;
+        expect(delivered).toBe('SIGTERM');
+      },
+      { timeoutMs: 50 },
+    );
+    expect(Date.now() - start).toBeLessThan(1_000);
   });
 });
 
