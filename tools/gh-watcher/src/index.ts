@@ -9,3 +9,5 @@ export * from './core/follow.js';
 export * from './core/pr.js';
 export * from './core/pr-wait.js';
 export * from './core/wait-registry.js';
+export * from './core/dashboard.js';
+export * from './core/dashboard-server.js';

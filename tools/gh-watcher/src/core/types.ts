@@ -315,6 +315,172 @@ export interface WaitView {
   matchedKind?: string;
 }
 
+export type DashboardSourceState = 'live' | 'stale' | 'error';
+
+export type DashboardSourceWarning =
+  'relay-unreachable' | 'relay-restarted' | 'snapshot-stale' | 'partial-data';
+
+export interface SourceHealth {
+  state: DashboardSourceState;
+  fetchedAt?: string;
+  warning?: DashboardSourceWarning;
+}
+
+export interface DashboardScope {
+  kind: 'thread' | 'local';
+  label?: string;
+}
+
+export type DashboardPrLifecycle = 'open' | 'draft' | 'merged' | 'closed' | 'none';
+
+export type DashboardReviewDecision = 'approved' | 'changes_requested' | 'review_required' | null;
+
+export type DashboardMergeState = 'mergeable' | 'conflicting' | 'blocked' | 'unknown' | 'merged';
+
+export type DashboardChecksState = 'failing' | 'pending' | 'passing' | 'none' | 'unverified';
+
+export type DashboardCheckItemState = 'failed' | 'pending' | 'passed' | 'skipped' | 'neutral';
+
+export interface DashboardReview {
+  author: string;
+  state: 'approved' | 'changes_requested' | 'commented' | 'dismissed';
+  submittedAt?: string;
+  url?: string;
+}
+
+export interface DashboardCheckStep {
+  name: string;
+  state: DashboardCheckItemState;
+}
+
+export interface DashboardCheckJob {
+  id: string;
+  name: string;
+  state: DashboardCheckItemState;
+  conclusion?: string;
+  url?: string;
+  steps?: DashboardCheckStep[];
+}
+
+export interface DashboardCheckItem {
+  id: string;
+  kind: 'workflow' | 'check' | 'status';
+  name: string;
+  state: DashboardCheckItemState;
+  conclusion?: string;
+  url?: string;
+  jobs?: DashboardCheckJob[];
+}
+
+export interface DashboardCheckCounts {
+  failed: number;
+  pending: number;
+  passed: number;
+  skipped: number;
+  neutral: number;
+}
+
+export interface DashboardChecks {
+  state: DashboardChecksState;
+  verifiedSha?: string;
+  counts: DashboardCheckCounts;
+  items: DashboardCheckItem[];
+}
+
+export interface DashboardPrMerged {
+  at: string;
+  sha?: string;
+  by?: string;
+}
+
+export interface DashboardPrInfo {
+  number: number;
+  title?: string;
+  url?: string;
+  headRef?: string;
+  headSha?: string;
+  reviewDecision: DashboardReviewDecision;
+  reviews: DashboardReview[];
+  reviewsTruncated?: boolean;
+  merged?: DashboardPrMerged;
+}
+
+export interface DashboardTarget {
+  repo: string;
+  kind: TargetKind;
+  ref: string;
+  saved: boolean;
+  watchNames?: string[];
+}
+
+export interface DashboardGithubLane {
+  lifecycle: DashboardPrLifecycle;
+  pr: DashboardPrInfo | null;
+  checks: DashboardChecks;
+  reviewDecision: DashboardReviewDecision;
+  mergeState: DashboardMergeState;
+}
+
+export type DashboardWaitPhase = WaitEffectivePhase | 'idle';
+
+export interface DashboardWaitLane {
+  phase: DashboardWaitPhase;
+  activeCount: number;
+  items: WaitView[];
+}
+
+export interface DashboardRow {
+  rowKey: string;
+  target: DashboardTarget;
+  github: DashboardGithubLane;
+  wait: DashboardWaitLane;
+  source: SourceHealth;
+}
+
+export interface DashboardSnapshot {
+  schemaVersion: 1;
+  type: 'snapshot';
+  generation: string;
+  sequence: number;
+  observedAt: string;
+  scope: DashboardScope;
+  source: SourceHealth;
+  rows: DashboardRow[];
+}
+
+export interface DashboardDelta {
+  schemaVersion: 1;
+  type: 'upsert' | 'remove';
+  generation: string;
+  sequence: number;
+  observedAt: string;
+  rowKey: string;
+  row?: DashboardRow;
+  source?: SourceHealth;
+}
+
+export type DashboardMessage = DashboardSnapshot | DashboardDelta;
+
+export interface CiWatchCardSummary {
+  totalRows: number;
+  activeWaits: number;
+  failingRows: number;
+  pendingRows: number;
+  passingRows: number;
+  unverifiedRows: number;
+  noneRows: number;
+}
+
+export interface CiWatchCard {
+  schema: 't3.card.v1';
+  kind: 'ci_watch';
+  observedAt: string;
+  scope: DashboardScope;
+  source: SourceHealth;
+  summary: CiWatchCardSummary;
+  rows: DashboardRow[];
+}
+
 export function targetKey(target: WatchTarget): string {
   switch (target.kind) {
     case 'run':
