@@ -8,3 +8,4 @@ export * from './core/wait.js';
 export * from './core/follow.js';
 export * from './core/pr.js';
 export * from './core/pr-wait.js';
+export * from './core/wait-registry.js';
