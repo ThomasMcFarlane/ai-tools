@@ -261,6 +261,60 @@ export interface GhWatcherState {
   lastFired: Record<string, { state: CheckState; runsKey: string }>;
 }
 
+export type WaitMode = 'checks' | 'pr';
+
+export type WaitRecordPhase = 'active' | 'finished';
+
+export type WaitEffectivePhase = 'active' | 'stale' | 'unknown' | 'finished';
+
+export type WaitOutcomeKind =
+  'success' | 'failure' | 'matched' | 'timeout' | 'cancelled' | 'error' | 'merged' | 'closed';
+
+/** Internal process identity used only for same-host liveness validation. Never expose in view projections. */
+export interface WaitProcessIdentity {
+  hostId: string;
+  pidNamespace?: string;
+  pid: number;
+  processStartId?: string;
+}
+
+/** Versioned record persisted atomically under `<stateDir>/waits/<id>.json`. */
+export interface WaitRecord {
+  v: 1;
+  id: string;
+  mode: WaitMode;
+  repo: string;
+  target: WatchTarget;
+  kinds?: 'any' | PrEventKind[];
+  changesOnly?: boolean;
+  since?: string;
+  phase: WaitRecordPhase;
+  startedAt: string;
+  deadlineAt?: string;
+  heartbeatAt: string;
+  leaseExpiresAt: string;
+  endedAt?: string;
+  outcome?: WaitOutcomeKind;
+  matchedKind?: string;
+  process: WaitProcessIdentity;
+}
+
+/** Public view projection for a wait record; excludes internal process identity and lease internals. */
+export interface WaitView {
+  id: string;
+  mode: WaitMode;
+  kinds?: 'any' | PrEventKind[];
+  changesOnly?: boolean;
+  since?: string;
+  phase: WaitEffectivePhase;
+  startedAt: string;
+  deadlineAt?: string;
+  heartbeatAt: string;
+  endedAt?: string;
+  outcome?: WaitOutcomeKind;
+  matchedKind?: string;
+}
+
 export function targetKey(target: WatchTarget): string {
   switch (target.kind) {
     case 'run':

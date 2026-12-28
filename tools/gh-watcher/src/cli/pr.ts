@@ -1,8 +1,15 @@
 import type { Command } from 'commander';
 import { resolveEventsUrl } from '../core/events.js';
 import { RelaySession, RelayUnreachableError, prStatusToSnapshot } from '../core/relay.js';
-import { followPrEvents, waitForPrEvent, type PrTarget, type PrWaitOptions, type PrWaitResult } from '../core/pr-wait.js';
+import {
+  followPrEvents,
+  waitForPrEvent,
+  type PrTarget,
+  type PrWaitOptions,
+  type PrWaitResult,
+} from '../core/pr-wait.js';
 import { latestReviewPerAuthor, parseEventKinds } from '../core/pr.js';
+import { startWait, withWaitSignals } from '../core/wait-registry.js';
 import type { PrSnapshot } from '../core/types.js';
 import { formatDuration, parseDuration, parseWaitTimeout } from './duration.js';
 import { printJson } from './output.js';
@@ -87,8 +94,16 @@ async function statusAction(flags: PrTargetFlags): Promise<void> {
   }));
   let snapshot: PrSnapshot | undefined;
   try {
-    const session = new RelaySession({ baseUrl: resolveEventsUrl(flags.eventsUrl), deadline: Date.now() + timeoutMs });
-    const response = await session.prStatus(repo, target.kind === 'pr' ? { number: target.number } : { branch: target.branch }, 0, 0);
+    const session = new RelaySession({
+      baseUrl: resolveEventsUrl(flags.eventsUrl),
+      deadline: Date.now() + timeoutMs,
+    });
+    const response = await session.prStatus(
+      repo,
+      target.kind === 'pr' ? { number: target.number } : { branch: target.branch },
+      0,
+      0,
+    );
     snapshot = prStatusToSnapshot(response);
   } catch (error) {
     if (reportRelayError(error, flags.json)) {
@@ -102,7 +117,9 @@ async function statusAction(flags: PrTargetFlags): Promise<void> {
     if (flags.json) {
       printJson({ state: 'none' });
     } else {
-      console.log(`no pull request for branch ${target.kind === 'branch' ? target.branch : ''} in ${repo}`);
+      console.log(
+        `no pull request for branch ${target.kind === 'branch' ? target.branch : ''} in ${repo}`,
+      );
     }
     return;
   }
@@ -147,6 +164,15 @@ function parseWaitOptions(flags: PrWaitFlags): { options: PrWaitOptions; timeout
 
 async function waitAction(flags: PrWaitFlags): Promise<void> {
   const { options, timeoutMs } = buildWaitOptions(flags);
+  const waitHandle = await startWait({
+    mode: 'pr',
+    repo: options.repo,
+    target: options.target,
+    kinds: options.any ? 'any' : options.kinds,
+    ...(options.changesOnly ? { changesOnly: true } : {}),
+    ...(options.since !== undefined ? { since: options.since } : {}),
+    timeoutMs,
+  });
   const onPoll = (): void => {
     if (flags.json !== true) {
       process.stderr.write('.');
@@ -154,8 +180,9 @@ async function waitAction(flags: PrWaitFlags): Promise<void> {
   };
   let result: PrWaitResult;
   try {
-    result = await waitForPrEvent(options, { onPoll });
+    result = await withWaitSignals(waitHandle, () => waitForPrEvent(options, { onPoll }));
   } catch (error) {
+    await waitHandle.finish('error');
     if (reportRelayError(error, flags.json)) {
       return;
     }
@@ -164,6 +191,7 @@ async function waitAction(flags: PrWaitFlags): Promise<void> {
     return;
   }
   if (result.kind === 'timeout') {
+    await waitHandle.finish('timeout');
     if (flags.json) {
       printJson({
         matched: false,
@@ -180,6 +208,14 @@ async function waitAction(flags: PrWaitFlags): Promise<void> {
     process.exitCode = 124;
     return;
   }
+  const firstEvent = result.events[0];
+  const matchedKind =
+    firstEvent === undefined
+      ? undefined
+      : firstEvent.kind === 'review' && firstEvent.reviewState !== undefined
+        ? firstEvent.reviewState.toLowerCase()
+        : firstEvent.kind;
+  await waitHandle.finish('matched', matchedKind !== undefined ? { matchedKind } : undefined);
   if (flags.json) {
     printJson({
       matched: true,
@@ -192,7 +228,9 @@ async function waitAction(flags: PrWaitFlags): Promise<void> {
     return;
   }
   process.stderr.write('\n');
-  console.log(`matched ${result.events.map((event) => event.kind).join(', ')} on #${result.pr.number} (${result.pr.state})`);
+  console.log(
+    `matched ${result.events.map((event) => event.kind).join(', ')} on #${result.pr.number} (${result.pr.state})`,
+  );
 }
 
 async function followAction(flags: PrWaitFlags): Promise<void> {
@@ -201,12 +239,16 @@ async function followAction(flags: PrWaitFlags): Promise<void> {
   try {
     result = await followPrEvents(options, {
       onEvent: (event, pr) => {
-        process.stdout.write(`${JSON.stringify({ repo: options.repo, pr: pr.number, ...event })}\n`);
+        process.stdout.write(
+          `${JSON.stringify({ repo: options.repo, pr: pr.number, ...event })}\n`,
+        );
       },
     });
   } catch (error) {
     if (error instanceof RelayUnreachableError) {
-      process.stdout.write(`${JSON.stringify({ error: 'relay_unreachable', url: error.url, message: error.message })}\n`);
+      process.stdout.write(
+        `${JSON.stringify({ error: 'relay_unreachable', url: error.url, message: error.message })}\n`,
+      );
     }
     if (reportRelayError(error, false)) {
       return;
@@ -235,12 +277,17 @@ function addWaitOptions(command: Command): Command {
   return addTargetOptions(command)
     .option('--on <kinds>', 'comma-separated event kinds, or any', 'any')
     .option('--timeout <duration>', 'optional overall limit; without it the wait never times out')
-    .option('--since <time>', 'ISO time: comments and reviews after it count as new even if already present')
+    .option(
+      '--since <time>',
+      'ISO time: comments and reviews after it count as new even if already present',
+    )
     .option('--changes-only', 'do not match a state the pull request is already in', false);
 }
 
 export function registerPrCommands(program: Command): void {
-  const pr = program.command('pr').description('Watch pull request events (long-polls the relay; never polls GitHub)');
+  const pr = program
+    .command('pr')
+    .description('Watch pull request events (long-polls the relay; never polls GitHub)');
   addTargetOptions(pr.command('status'))
     .description('Show the current state, comments and reviews of a pull request once')
     .option('--timeout <duration>', 'longest wait for an unreachable relay, capped at 24h', '10m')

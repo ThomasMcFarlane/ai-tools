@@ -8,6 +8,7 @@ import { readStatus } from '../core/wait.js';
 import { RelayUnreachableError } from '../core/relay.js';
 import { followTarget } from '../core/follow.js';
 import { waitForTerminal, type WaitResult, type WaitSource } from '../core/wait.js';
+import { startWait, withWaitSignals } from '../core/wait-registry.js';
 import type {
   CheckReport,
   CheckState,
@@ -191,39 +192,43 @@ async function waitAction(flags: WaitFlags): Promise<void> {
     return;
   }
   const { repo, target, timeoutMs } = parsed;
+  const waitHandle = await startWait({ mode: 'checks', repo, target, timeoutMs });
   let result: WaitResult;
   let seen = new Map<string, string>();
   try {
-    result = await waitForTerminal(
-      { repo, target, timeoutMs, eventsUrl: resolveEventsUrl(flags.eventsUrl) },
-      {
-        onPending: (report) => {
-          if (flags.json) {
-            return;
-          }
-          // Report every status change of a non-Actions check; otherwise just show liveness.
-          const next = new Map(
-            report.checks.map((check) => [
-              `${check.kind}:${check.source}:${check.name}`,
-              check.status,
-            ]),
-          );
-          let changed = false;
-          for (const check of report.checks) {
-            const key = `${check.kind}:${check.source}:${check.name}`;
-            if (seen.get(key) !== check.status) {
-              process.stderr.write(`\ncheck '${check.name}' is ${check.status}\n`);
-              changed = true;
+    result = await withWaitSignals(waitHandle, () =>
+      waitForTerminal(
+        { repo, target, timeoutMs, eventsUrl: resolveEventsUrl(flags.eventsUrl) },
+        {
+          onPending: (report) => {
+            if (flags.json) {
+              return;
             }
-          }
-          seen = next;
-          if (!changed) {
-            process.stderr.write('.');
-          }
+            // Report every status change of a non-Actions check; otherwise just show liveness.
+            const next = new Map(
+              report.checks.map((check) => [
+                `${check.kind}:${check.source}:${check.name}`,
+                check.status,
+              ]),
+            );
+            let changed = false;
+            for (const check of report.checks) {
+              const key = `${check.kind}:${check.source}:${check.name}`;
+              if (seen.get(key) !== check.status) {
+                process.stderr.write(`\ncheck '${check.name}' is ${check.status}\n`);
+                changed = true;
+              }
+            }
+            seen = next;
+            if (!changed) {
+              process.stderr.write('.');
+            }
+          },
         },
-      },
+      ),
     );
   } catch (error) {
+    await waitHandle.finish('error');
     if (reportRelayError(error, flags.json)) {
       return;
     }
@@ -239,6 +244,7 @@ async function waitAction(flags: WaitFlags): Promise<void> {
     return;
   }
   if (result.kind === 'timeout') {
+    await waitHandle.finish('timeout');
     if (flags.json) {
       printJson({
         state: result.state,
@@ -255,6 +261,7 @@ async function waitAction(flags: WaitFlags): Promise<void> {
     return;
   }
   if (result.kind === 'pr_ended') {
+    await waitHandle.finish(result.pr.state);
     if (flags.json) {
       printJson({ ...result.pr, source: result.source });
     } else {
@@ -265,6 +272,7 @@ async function waitAction(flags: WaitFlags): Promise<void> {
     return;
   }
   const { report } = result;
+  await waitHandle.finish(report.state === 'success' ? 'success' : 'failure');
   const outcome: WaitOutcome = {
     state: report.state,
     runsCount: report.runs.length,
