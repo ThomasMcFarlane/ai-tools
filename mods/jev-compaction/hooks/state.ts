@@ -81,8 +81,48 @@ export function truncate(text: string, limit: number): string {
   return text.length <= limit ? text : `${cutHead(text, Math.max(0, limit - 1))}…`
 }
 
+/** FNV-1a over UTF-16 units, twice with different seeds: a short stable key, not a security hash. */
+export function hash(text: string): string {
+  let a = 0x811c9dc5
+  let b = 0x01000193
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    a = Math.imul(a ^ c, 0x01000193) >>> 0
+    b = Math.imul(b ^ c, 0x85ebca6b) >>> 0
+  }
+  return a.toString(36) + b.toString(36)
+}
+
 export function isPinned(index: number, total: number, preserveRecentMessages: number): boolean {
   return index === 0 || index >= total - preserveRecentMessages
+}
+
+const NON_PROMPT_USER_PREFIX = /^(?:<(?:task-notification|system-reminder|local-command|command-name|command-message)\b|\[Request interrupted\b)/
+
+/** True when a user message is a real prompt rather than a tool result, meta row, notification, or command output. */
+export function isRealUserPrompt(m: Message): boolean {
+  if (m.role !== 'user' || (m.toolResults ?? []).length > 0) return false
+  if ((m as Message & { isMeta?: boolean }).isMeta === true) return false
+  const trimmed = m.text.trimStart()
+  if (trimmed.length === 0) return false
+  if (NON_PROMPT_USER_PREFIX.test(trimmed)) return false
+  return true
+}
+
+/**
+ * Indexes of the active (most recent) plain user prompt messages that must stay verbatim:
+ * the last real user prompt message, skipping notifications, meta rows, and command output.
+ */
+export function activeUserPromptIndexes(messages: readonly Message[], count = 1): Set<number> {
+  const indexes = new Set<number>()
+  let found = 0
+  for (let i = messages.length - 1; i >= 0 && found < count; i--) {
+    const m = messages[i]
+    if (!m || !isRealUserPrompt(m)) continue
+    indexes.add(i)
+    found++
+  }
+  return indexes
 }
 
 /**
@@ -92,11 +132,11 @@ export function isPinned(index: number, total: number, preserveRecentMessages: n
  * already carries a jev-compaction marker.
  */
 export function collectToolCalls(messages: readonly Message[], preserve: number, protect?: Protect): ToolCall[] {
-  const results = new Map<string, { index: number; chars: number; isError: boolean; marked: boolean; skill: boolean }>()
+  const results = new Map<string, { index: number; chars: number; hash: string; isError: boolean; marked: boolean; skill: boolean }>()
   const guarded = new Set<number>(protect?.indexes)
   messages.forEach((message, index) => {
     for (const r of message.toolResults ?? []) {
-      results.set(r.tool_use_id, { index, chars: r.text.length, isError: r.isError, marked: hasNote(r.text), skill: hasSkillMarker(r.text) })
+      results.set(r.tool_use_id, { index, chars: r.text.length, hash: hash(r.text), isError: r.isError, marked: hasNote(r.text), skill: hasSkillMarker(r.text) })
       if (protect?.ids.has(r.tool_use_id)) guarded.add(index)
     }
   })
@@ -113,6 +153,7 @@ export function collectToolCalls(messages: readonly Message[], preserve: number,
         callIndex,
         resultIndex: found.index,
         resultChars: found.chars,
+        resultHash: found.hash,
         isError: found.isError,
         pinned:
           isPinned(callIndex, messages.length, preserve) ||
@@ -185,10 +226,10 @@ function historyEntries(messages: readonly Message[], calls: readonly ToolCall[]
   return entries
 }
 
-/** The last three user prompts, as the default `goal`. */
+/** The last three real user prompts, as the default `goal`. */
 export function goalFromMessages(messages: readonly Message[]): string {
   return messages
-    .filter((m) => m.role === 'user' && m.text.trim().length > 0 && (m.toolResults ?? []).length === 0)
+    .filter(isRealUserPrompt)
     .slice(-3)
     .map((m) => truncate(m.text, 500))
     .join('\n')
@@ -250,13 +291,14 @@ export function fitState(
     if (fits()) return fitted(history, tokens, `inputs<=${limit}`)
   }
 
-  const pinned = (entry: HistoryEntry) => isPinned(entry.i, messages.length, options.preserveRecentMessages)
+  const activePrompts = activeUserPromptIndexes(messages)
+  const pinned = (entry: HistoryEntry) => isPinned(entry.i, messages.length, options.preserveRecentMessages) || activePrompts.has(entry.i)
   const indices = history.map((_, index) => index)
   const order = [...indices.filter((i) => !pinned(history[i]!)), ...indices.filter((i) => pinned(history[i]!))]
 
   for (const index of order) {
     const entry = history[index]!
-    if (entry.text.length <= TEXT_HEAD + TEXT_TAIL + 40) continue
+    if (activePrompts.has(entry.i) || entry.text.length <= TEXT_HEAD + TEXT_TAIL + 40) continue
     shrink(index, (e) => {
       e.text = abridgeForState(e.text)
     })
@@ -307,6 +349,17 @@ export function fitState(
   perEntry = history.map(entryTokens)
   tokens = baseTokens + perEntry.reduce((sum, n) => sum + n, 0)
   if (fits()) return fitted(history, tokens, 'old calls merged')
+
+  // Before dropping unpinned calls from the state, abridge giant active prompts in the Jev state
+  // only (the transcript copy remains verbatim) so unpinned calls stay visible for pruning.
+  for (let i = 0; i < history.length; i++) {
+    const entry = history[i]!
+    if (!activePrompts.has(entry.i) || entry.text.length <= TEXT_HEAD + TEXT_TAIL + 40) continue
+    shrink(i, (e) => {
+      e.text = abridgeForState(e.text)
+    })
+    if (fits()) return fitted(history, tokens, 'active prompt abridged')
+  }
 
   // Last resort: show the oldest part and the pinned ends only; what is not shown cannot be judged and stays.
   // Folded runs lose their newest call lines one at a time. A placeholder entry says that messages are missing.
