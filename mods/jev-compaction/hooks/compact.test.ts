@@ -1280,6 +1280,27 @@ describe('OPUS-01: parallel tool_use batches stay intact and adjacent', () => {
     expect(stats).toMatchObject({ toolsKept: 0, resultsTruncated: 0, callsDropped: 2 })
     expect(out.some((m) => m.text.includes('jev dropped'))).toBe(true)
   })
+
+  test('interleaved non-overlapping parallel rows omit note-only row between tool rows', async () => {
+    const resA = long(1200, 'a')
+    const resB = long(1200, 'b')
+    const resC = long(1200, 'c')
+    const messages = [
+      user('start'),
+      ...call('a', resA),
+      ...call('b', resB),
+      ...call('c', resC),
+      ...tail(),
+    ]
+    // Keep A and C, drop only B (interleaved: use A, result A, use B, result B, use C, result C).
+    const jev = fakeJev({ call_t1: 0.9, result_t1: 0.9, call_t2: 0.1, result_t2: 0.1, call_t3: 0.9, result_t3: 0.9 })
+    const { messages: out, stats } = await compact(messages, jev.ask)
+    expect(pairsIntact(out)).toBe(true)
+    expect(pairsAdjacent(out)).toBe(true)
+    expect(stats).toMatchObject({ toolsKept: 2, resultsTruncated: 0, callsDropped: 1 })
+    expect(out.flatMap((m) => m.toolUses).map((t) => t.tool_use_id)).toEqual(['a', 'c'])
+    expect(out.some((m) => m.text.includes('jev dropped'))).toBe(false)
+  })
 })
 
 describe('ASTRA-18: active user prompt is pinned verbatim', () => {
@@ -1310,12 +1331,14 @@ describe('ASTRA-18: active user prompt is pinned verbatim', () => {
     const sysRem = user('<system-reminder>hook note</system-reminder>')
     const cmdOut = user('<local-command-stdout>ok</local-command-stdout>')
     const cmdName = user('<command-name>/status</command-name>')
-    const messages = [user('first'), assistant('ok'), user('active real prompt'), ...call('c1', 'out'), meta, notif, sysRem, cmdOut, cmdName, user('   ')]
+    const interrupted = user('[Request interrupted by user for tool use]')
+    const messages = [user('first'), assistant('ok'), user('active real prompt'), ...call('c1', 'out'), meta, notif, sysRem, cmdOut, cmdName, interrupted, user('   ')]
     expect(isRealUserPrompt(meta)).toBe(false)
     expect(isRealUserPrompt(notif)).toBe(false)
     expect(isRealUserPrompt(sysRem)).toBe(false)
     expect(isRealUserPrompt(cmdOut)).toBe(false)
     expect(isRealUserPrompt(cmdName)).toBe(false)
+    expect(isRealUserPrompt(interrupted)).toBe(false)
     expect([...activeUserPromptIndexes(messages)]).toEqual([2])
     expect(goalFromMessages(messages)).toBe('first\nactive real prompt')
   })
@@ -1337,6 +1360,24 @@ describe('ASTRA-18: active user prompt is pinned verbatim', () => {
     const entry = fitted.state.history.find((e) => e.i === 2)
     expect(entry?.text).toBe(activePrompt)
     expect(entry?.text).toContain(constraint)
+  })
+
+  test('fitState falls back to abridging a giant active prompt instead of throwing while leaving transcript verbatim', () => {
+    const giantPrompt = 'Giant prompt start. ' + 'word '.repeat(8000) + 'Giant prompt end.'
+    const messages = [
+      user('session start'),
+      user(giantPrompt),
+      ...call('c1', long(1500)),
+      ...call('c2', long(1500)),
+      ...call('c3', long(1500)),
+      ...call('c4', long(1500)),
+    ]
+    const calls = collectToolCalls(messages, 6)
+    const fitted = fitState(messages, calls, { maxStateTokens: 1500, preserveRecentMessages: 6, goal: '' })
+    expect(fitted.stage).toBe('active prompt abridged')
+    const entry = fitted.state.history.find((e) => e.i === 1)
+    expect(entry?.text).toContain('chars omitted')
+    expect(messages[1]?.text).toBe(giantPrompt)
   })
 })
 

@@ -510,7 +510,25 @@ export function applyDecisions(
     }
     out.push(rebuilt)
   })
-  return shrink?.narration ? foldNarration(out, noteOnly, noteCount, narr, textCalls, counts) : out
+  const clean = withoutInterleavedNotes(out, noteOnly)
+  return shrink?.narration ? foldNarration(clean, noteOnly, noteCount, narr, textCalls, counts) : clean
+}
+
+const hasToolContent = (m: Message | undefined) => m !== undefined && (m.toolUses.length > 0 || (m.toolResults ?? []).length > 0)
+
+/**
+ * Removes note-only drop rows that sit directly between tool call/result rows so they never
+ * split an interleaved parallel batch (e.g. `use A, result A, note(B), use C, result C`).
+ */
+function withoutInterleavedNotes(list: Message[], noteOnly: ReadonlyMap<Message, Tally>): Message[] {
+  return list.filter((m, idx) => {
+    if (!noteOnly.has(m)) return true
+    let prevIdx = idx - 1
+    while (prevIdx >= 0 && noteOnly.has(list[prevIdx]!)) prevIdx--
+    let nextIdx = idx + 1
+    while (nextIdx < list.length && noteOnly.has(list[nextIdx]!)) nextIdx++
+    return !(hasToolContent(list[prevIdx]) && hasToolContent(list[nextIdx]))
+  })
 }
 
 /**

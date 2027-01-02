@@ -97,7 +97,7 @@ export function isPinned(index: number, total: number, preserveRecentMessages: n
   return index === 0 || index >= total - preserveRecentMessages
 }
 
-const NON_PROMPT_USER_PREFIX = /^<(?:task-notification|system-reminder|local-command|command-name|command-message)\b/
+const NON_PROMPT_USER_PREFIX = /^(?:<(?:task-notification|system-reminder|local-command|command-name|command-message)\b|\[Request interrupted\b)/
 
 /** True when a user message is a real prompt rather than a tool result, meta row, notification, or command output. */
 export function isRealUserPrompt(m: Message): boolean {
@@ -387,6 +387,32 @@ export function fitState(
     result.visibleTexts.delete(note.i)
     for (const e of history) if (e !== note && e.text.length > 0 && !collapsed.has(e.i)) result.visibleTexts.add(e.i)
     return result
+  }
+
+  // Last-resort fallback for giant active prompts: abridge them in the Jev state only (the transcript copy stays verbatim).
+  if (tokens + PLACEHOLDER_TOKENS > options.maxStateTokens) {
+    let abridgedActive = false
+    for (let i = 0; i < history.length; i++) {
+      const entry = history[i]!
+      if (!activePrompts.has(entry.i) || entry.text.length <= TEXT_HEAD + TEXT_TAIL + 40) continue
+      shrink(i, (e) => {
+        e.text = abridgeForState(e.text)
+      })
+      abridgedActive = true
+    }
+    if (abridgedActive && tokens + PLACEHOLDER_TOKENS <= options.maxStateTokens) {
+      const at = Number.isFinite(firstAt) ? firstAt : history.findIndex((e) => !pinned(e))
+      if (leftOut > 0) {
+        const note: HistoryEntry = { i: history[Math.max(0, at)]?.i ?? 0, role: 'assistant', text: `[${leftOut} messages left out]` }
+        history.splice(Math.max(0, at), 0, note)
+        tokens += entryTokens(note)
+        const result = fitted(history, tokens, 'active prompt abridged')
+        result.visibleTexts.delete(note.i)
+        for (const e of history) if (e !== note && e.text.length > 0 && !collapsed.has(e.i)) result.visibleTexts.add(e.i)
+        return result
+      }
+      return fitted(history, tokens, 'active prompt abridged')
+    }
   }
 
   throw new Error(`history too large for Jev (~${tokens} tokens after truncation, limit ${options.maxStateTokens})`)
