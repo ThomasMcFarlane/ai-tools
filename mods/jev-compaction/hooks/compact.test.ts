@@ -2,7 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import { abridgeText, applyDecisions, callKey, collectTexts, compact, downgradePartialBatches, hash, noteHead, prescore, resolveOptions, resultKey, signalLines, textKey } from './compact'
 import { compressWords } from './squeeze'
-import { STATE_CONTEXT, activeUserPromptIndexes, collectToolCalls, goalFromMessages, hasNote, hasSkillMarker, isSkillCall } from './state'
+import { STATE_CONTEXT, activeUserPromptIndexes, collectToolCalls, fitState, goalFromMessages, hasNote, hasSkillMarker, isRealUserPrompt, isSkillCall } from './state'
 import type { JevAsker, Message, Scores } from './types'
 
 const long = (n: number, ch = 'x') => ch.repeat(n)
@@ -1243,6 +1243,43 @@ describe('OPUS-01: parallel tool_use batches stay intact and adjacent', () => {
     expect(stats).toMatchObject({ toolsKept: 0, resultsTruncated: 0, callsDropped: 2 })
     expect(out[1]?.text).toBe('[jev dropped 2 calls: Bash ×1, Read ×1]')
   })
+
+  test('split-row parallel batch (one tool_use per JSONL row) downgrades drop_call to drop_result when any call stays', async () => {
+    const resA = long(2000, 'a')
+    const resB = long(2000, 'b')
+    const useA = assistant('', { handle: 'a-split-1', toolUses: [{ tool_use_id: 's1', tool: 'Bash', input: { command: 'echo 1' }, text: resA }] })
+    const useB = assistant('', { handle: 'a-split-2', toolUses: [{ tool_use_id: 's2', tool: 'Bash', input: { command: 'echo 2' }, text: resB }] })
+    const gotA = user('', { handle: 'u-split-1', toolResults: [{ tool_use_id: 's1', text: resA, isError: false }] })
+    const gotB = user('', { handle: 'u-split-2', toolResults: [{ tool_use_id: 's2', text: resB, isError: false }] })
+    const messages = [user('start'), useA, useB, gotA, gotB, ...tail()]
+    // s1 kept, s2 dropped -> row ranges [1,3] and [2,4] overlap, so s2 must downgrade to drop_result.
+    const jev = fakeJev({ call_t1: 0.9, result_t1: 0.9, call_t2: 0.1, result_t2: 0.1 })
+    const { messages: out, stats } = await compact(messages, jev.ask)
+    expect(pairsIntact(out)).toBe(true)
+    expect(out[1]).toBe(useA)
+    expect(out[2]).toBe(useB)
+    expect(out.some((m) => m.text.includes('jev dropped'))).toBe(false)
+    expect(stats).toMatchObject({ toolsKept: 1, resultsTruncated: 1, callsDropped: 0 })
+    expect(out[3]?.toolResults?.[0]?.text).toBe(resA)
+    expect(out[4]?.toolResults?.[0]?.text).toContain('jev-compaction truncated')
+  })
+
+  test('all-dropped split-row parallel batch still drops cleanly', async () => {
+    const resA = long(2000, 'a')
+    const resB = long(2000, 'b')
+    const messages = [
+      user('start'),
+      assistant('', { toolUses: [{ tool_use_id: 's1', tool: 'Bash', input: { command: 'echo 1' }, text: resA }] }),
+      assistant('', { toolUses: [{ tool_use_id: 's2', tool: 'Read', input: { file_path: '/tmp/b' }, text: resB }] }),
+      user('', { toolResults: [{ tool_use_id: 's1', text: resA, isError: false }] }),
+      user('', { toolResults: [{ tool_use_id: 's2', text: resB, isError: false }] }),
+      ...tail(),
+    ]
+    const { messages: out, stats } = await compact(messages, fakeJev({}, 0.1).ask)
+    expect(pairsIntact(out)).toBe(true)
+    expect(stats).toMatchObject({ toolsKept: 0, resultsTruncated: 0, callsDropped: 2 })
+    expect(out.some((m) => m.text.includes('jev dropped'))).toBe(true)
+  })
 })
 
 describe('ASTRA-18: active user prompt is pinned verbatim', () => {
@@ -1267,9 +1304,39 @@ describe('ASTRA-18: active user prompt is pinned verbatim', () => {
     }
   })
 
-  test('activeUserPromptIndexes skips empty and tool-result user messages', () => {
-    const messages = [user('first'), assistant('ok'), user('active'), ...call('c1', 'out'), user('   ')]
+  test('activeUserPromptIndexes and goalFromMessages skip notifications, meta rows, and command output', () => {
+    const meta = user('internal meta row', { isMeta: true } as Partial<Message>)
+    const notif = user('<task-notification><task-id>s1</task-id><status>completed</status></task-notification>')
+    const sysRem = user('<system-reminder>hook note</system-reminder>')
+    const cmdOut = user('<local-command-stdout>ok</local-command-stdout>')
+    const cmdName = user('<command-name>/status</command-name>')
+    const messages = [user('first'), assistant('ok'), user('active real prompt'), ...call('c1', 'out'), meta, notif, sysRem, cmdOut, cmdName, user('   ')]
+    expect(isRealUserPrompt(meta)).toBe(false)
+    expect(isRealUserPrompt(notif)).toBe(false)
+    expect(isRealUserPrompt(sysRem)).toBe(false)
+    expect(isRealUserPrompt(cmdOut)).toBe(false)
+    expect(isRealUserPrompt(cmdName)).toBe(false)
     expect([...activeUserPromptIndexes(messages)]).toEqual([2])
+    expect(goalFromMessages(messages)).toBe('first\nactive real prompt')
+  })
+
+  test('fitState preserves the full pinned active user prompt under tight maxStateTokens', () => {
+    const constraint = 'CONSTRAINT_KEEP_MIDDLE_EXACTLY_9421'
+    const activePrompt = 'Start. ' + 'a'.repeat(500) + ` ${constraint} ` + 'b'.repeat(500) + ' End.'
+    const messages = [
+      user('session start'),
+      assistant('filler ' + 'z'.repeat(1500)),
+      user(activePrompt),
+      ...call('c1', long(1500)),
+      ...call('c2', long(1500)),
+      ...call('c3', long(1500)),
+      ...call('c4', long(1500)),
+    ]
+    const calls = collectToolCalls(messages, 6)
+    const fitted = fitState(messages, calls, { maxStateTokens: 900, preserveRecentMessages: 6, goal: '' })
+    const entry = fitted.state.history.find((e) => e.i === 2)
+    expect(entry?.text).toBe(activePrompt)
+    expect(entry?.text).toContain(constraint)
   })
 })
 
@@ -1318,5 +1385,15 @@ describe('ASTRA-19: score cache keys include content hash, isError and goal hash
     const second = await compact(messagesA, jevB.ask, { goal: 'goal two' }, first.scores)
     expect(jevB.asked).toEqual(['call_t1', 'result_t1', 'text_m3'])
     expect(second.stats.reused).toBe(0)
+  })
+
+  test('new task-notification does not invalidate cached scores', async () => {
+    const messagesA = [user('real goal'), ...call('c1', green, input), assistant(long(800)), ...tail()]
+    const first = await compact(messagesA, fakeJev({ call_t1: 0.9, result_t1: 0.9, text_m3: 0.9 }).ask)
+    const messagesB = [...messagesA, user('<task-notification><status>completed</status></task-notification>')]
+    const jevB = fakeJev({}, 0.1)
+    const second = await compact(messagesB, jevB.ask, {}, first.scores)
+    expect(jevB.asked).toEqual([])
+    expect(second.stats.reused).toBe(3)
   })
 })

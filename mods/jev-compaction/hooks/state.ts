@@ -97,16 +97,28 @@ export function isPinned(index: number, total: number, preserveRecentMessages: n
   return index === 0 || index >= total - preserveRecentMessages
 }
 
+const NON_PROMPT_USER_PREFIX = /^<(?:task-notification|system-reminder|local-command|command-name|command-message)\b/
+
+/** True when a user message is a real prompt rather than a tool result, meta row, notification, or command output. */
+export function isRealUserPrompt(m: Message): boolean {
+  if (m.role !== 'user' || (m.toolResults ?? []).length > 0) return false
+  if ((m as Message & { isMeta?: boolean }).isMeta === true) return false
+  const trimmed = m.text.trimStart()
+  if (trimmed.length === 0) return false
+  if (NON_PROMPT_USER_PREFIX.test(trimmed)) return false
+  return true
+}
+
 /**
  * Indexes of the active (most recent) plain user prompt messages that must stay verbatim:
- * the last non-tool-result user message with text, plus any earlier ones in `goalFromMessages`.
+ * the last real user prompt message, skipping notifications, meta rows, and command output.
  */
 export function activeUserPromptIndexes(messages: readonly Message[], count = 1): Set<number> {
   const indexes = new Set<number>()
   let found = 0
   for (let i = messages.length - 1; i >= 0 && found < count; i--) {
     const m = messages[i]
-    if (!m || m.role !== 'user' || m.text.trim().length === 0 || (m.toolResults ?? []).length > 0) continue
+    if (!m || !isRealUserPrompt(m)) continue
     indexes.add(i)
     found++
   }
@@ -214,10 +226,10 @@ function historyEntries(messages: readonly Message[], calls: readonly ToolCall[]
   return entries
 }
 
-/** The last three user prompts, as the default `goal`. */
+/** The last three real user prompts, as the default `goal`. */
 export function goalFromMessages(messages: readonly Message[]): string {
   return messages
-    .filter((m) => m.role === 'user' && m.text.trim().length > 0 && (m.toolResults ?? []).length === 0)
+    .filter(isRealUserPrompt)
     .slice(-3)
     .map((m) => truncate(m.text, 500))
     .join('\n')
@@ -286,7 +298,7 @@ export function fitState(
 
   for (const index of order) {
     const entry = history[index]!
-    if (entry.text.length <= TEXT_HEAD + TEXT_TAIL + 40) continue
+    if (activePrompts.has(entry.i) || entry.text.length <= TEXT_HEAD + TEXT_TAIL + 40) continue
     shrink(index, (e) => {
       e.text = abridgeForState(e.text)
     })

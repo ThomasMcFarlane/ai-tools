@@ -336,10 +336,10 @@ export function isShortNarration(text: string, maxChars: number, edited: readonl
 }
 
 /**
- * Keeps every parallel tool-call batch intact: if any call in a batch (same assistant message
- * or same user tool-result message) is not dropped, every `drop_call` in that batch becomes
- * `drop_result` so no drop-note row is written into a kept assistant message or between a kept
- * call and its result.
+ * Keeps every parallel tool-call batch intact: groups calls sharing an assistant/result message
+ * AND calls whose call-to-result row ranges overlap (split-row parallel batches in JSONL transcripts).
+ * If any call in a batch is not dropped, every `drop_call` in that batch becomes `drop_result`
+ * so no drop-note row is written into a kept assistant message or between a kept call and its result.
  */
 export function downgradePartialBatches(messages: readonly Message[], tools: ReadonlyMap<string, ToolAction>): Map<string, ToolAction> {
   const parent = new Map<string, string>()
@@ -366,10 +366,36 @@ export function downgradePartialBatches(messages: readonly Message[], tools: Rea
       if (rootB !== rootA) parent.set(rootB, rootA)
     }
   }
-  for (const m of messages) {
-    if (m.toolUses.length > 0) union(m.toolUses.map((t) => t.tool_use_id))
+  const callIndexById = new Map<string, number>()
+  const resultIndexById = new Map<string, number>()
+  messages.forEach((m, index) => {
+    if (m.toolUses.length > 0) {
+      union(m.toolUses.map((t) => t.tool_use_id))
+      for (const t of m.toolUses) callIndexById.set(t.tool_use_id, index)
+    }
     const results = m.toolResults ?? []
-    if (results.length > 0) union(results.map((r) => r.tool_use_id))
+    if (results.length > 0) {
+      union(results.map((r) => r.tool_use_id))
+      for (const r of results) resultIndexById.set(r.tool_use_id, index)
+    }
+  })
+  const spans: { id: string; start: number; end: number }[] = []
+  for (const [id, callIdx] of callIndexById) {
+    const resIdx = resultIndexById.get(id)
+    if (resIdx === undefined) continue
+    spans.push({ id, start: Math.min(callIdx, resIdx), end: Math.max(callIdx, resIdx) })
+  }
+  spans.sort((a, b) => a.start - b.start || a.end - b.end)
+  let groupId: string | undefined
+  let groupEnd = -1
+  for (const span of spans) {
+    if (groupId !== undefined && span.start <= groupEnd) {
+      union([groupId, span.id])
+      groupEnd = Math.max(groupEnd, span.end)
+    } else {
+      groupId = span.id
+      groupEnd = span.end
+    }
   }
   const allDropped = new Map<string, boolean>()
   for (const id of parent.keys()) {
