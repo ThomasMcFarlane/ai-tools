@@ -27,6 +27,7 @@ export type ToolCall = {
   callIndex: number
   resultIndex: number
   resultChars: number
+  resultHash?: string
   isError: boolean
   /** In the first or the newest preserved messages; never a candidate. */
   pinned: boolean

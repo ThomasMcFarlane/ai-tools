@@ -81,8 +81,36 @@ export function truncate(text: string, limit: number): string {
   return text.length <= limit ? text : `${cutHead(text, Math.max(0, limit - 1))}…`
 }
 
+/** FNV-1a over UTF-16 units, twice with different seeds: a short stable key, not a security hash. */
+export function hash(text: string): string {
+  let a = 0x811c9dc5
+  let b = 0x01000193
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    a = Math.imul(a ^ c, 0x01000193) >>> 0
+    b = Math.imul(b ^ c, 0x85ebca6b) >>> 0
+  }
+  return a.toString(36) + b.toString(36)
+}
+
 export function isPinned(index: number, total: number, preserveRecentMessages: number): boolean {
   return index === 0 || index >= total - preserveRecentMessages
+}
+
+/**
+ * Indexes of the active (most recent) plain user prompt messages that must stay verbatim:
+ * the last non-tool-result user message with text, plus any earlier ones in `goalFromMessages`.
+ */
+export function activeUserPromptIndexes(messages: readonly Message[], count = 1): Set<number> {
+  const indexes = new Set<number>()
+  let found = 0
+  for (let i = messages.length - 1; i >= 0 && found < count; i--) {
+    const m = messages[i]
+    if (!m || m.role !== 'user' || m.text.trim().length === 0 || (m.toolResults ?? []).length > 0) continue
+    indexes.add(i)
+    found++
+  }
+  return indexes
 }
 
 /**
@@ -92,11 +120,11 @@ export function isPinned(index: number, total: number, preserveRecentMessages: n
  * already carries a jev-compaction marker.
  */
 export function collectToolCalls(messages: readonly Message[], preserve: number, protect?: Protect): ToolCall[] {
-  const results = new Map<string, { index: number; chars: number; isError: boolean; marked: boolean; skill: boolean }>()
+  const results = new Map<string, { index: number; chars: number; hash: string; isError: boolean; marked: boolean; skill: boolean }>()
   const guarded = new Set<number>(protect?.indexes)
   messages.forEach((message, index) => {
     for (const r of message.toolResults ?? []) {
-      results.set(r.tool_use_id, { index, chars: r.text.length, isError: r.isError, marked: hasNote(r.text), skill: hasSkillMarker(r.text) })
+      results.set(r.tool_use_id, { index, chars: r.text.length, hash: hash(r.text), isError: r.isError, marked: hasNote(r.text), skill: hasSkillMarker(r.text) })
       if (protect?.ids.has(r.tool_use_id)) guarded.add(index)
     }
   })
@@ -113,6 +141,7 @@ export function collectToolCalls(messages: readonly Message[], preserve: number,
         callIndex,
         resultIndex: found.index,
         resultChars: found.chars,
+        resultHash: found.hash,
         isError: found.isError,
         pinned:
           isPinned(callIndex, messages.length, preserve) ||
@@ -250,7 +279,8 @@ export function fitState(
     if (fits()) return fitted(history, tokens, `inputs<=${limit}`)
   }
 
-  const pinned = (entry: HistoryEntry) => isPinned(entry.i, messages.length, options.preserveRecentMessages)
+  const activePrompts = activeUserPromptIndexes(messages)
+  const pinned = (entry: HistoryEntry) => isPinned(entry.i, messages.length, options.preserveRecentMessages) || activePrompts.has(entry.i)
   const indices = history.map((_, index) => index)
   const order = [...indices.filter((i) => !pinned(history[i]!)), ...indices.filter((i) => pinned(history[i]!))]
 

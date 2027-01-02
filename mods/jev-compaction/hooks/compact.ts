@@ -1,6 +1,6 @@
 // Ported from fast-jev-compaction (MIT): batching, decisions and rebuilding, extended to message text.
 import { head as cutHead, tail as cutTail } from './unicode'
-import { collectToolCalls, estimateTokens, fitState, hasNote, hasSkillMarker, isPinned } from './state'
+import { activeUserPromptIndexes, collectToolCalls, estimateTokens, fitState, goalFromMessages, hasNote, hasSkillMarker, hash, isPinned } from './state'
 import { SIGNAL_LINES, SIGNAL_MAX_CHARS, SENTENCE_MIN_CHARS, compressWords, dropSegments, pickDrops, planSentences, sentenceQuestion, sentencesNote, signalLines } from './squeeze'
 import type { SentencePlan } from './squeeze'
 import type {
@@ -78,37 +78,46 @@ function stable(value: unknown): string {
   return JSON.stringify(value) ?? 'null'
 }
 
-/** FNV-1a over UTF-16 units, twice with different seeds: a short stable key, not a security hash. */
-export function hash(text: string): string {
-  let a = 0x811c9dc5
-  let b = 0x01000193
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i)
-    a = Math.imul(a ^ c, 0x01000193) >>> 0
-    b = Math.imul(b ^ c, 0x85ebca6b) >>> 0
-  }
-  return a.toString(36) + b.toString(36)
-}
+export { hash }
 
-export const callKey = (call: Pick<ToolCall, 'tool' | 'input'>) => `c:${call.tool}:${hash(stable(call.input))}`
-export const resultKey = (call: Pick<ToolCall, 'tool' | 'input' | 'resultChars'>) => `r:${call.tool}:${hash(stable(call.input))}:${call.resultChars}`
-export const textKey = (role: string, text: string) => `t:${role}:${hash(text)}`
-export const sentenceKey = (text: string) => `s:${hash(text)}`
+export const callKey = (call: Pick<ToolCall, 'tool' | 'input'>, goalHash?: string) =>
+  `c:${call.tool}:${hash(stable(call.input))}${goalHash ? `:g:${goalHash}` : ''}`
+export const resultKey = (
+  call: Pick<ToolCall, 'tool' | 'input' | 'resultChars'> & { resultHash?: string; isError?: boolean },
+  goalHash?: string,
+) => {
+  const contentId = call.resultHash ?? String(call.resultChars)
+  const err = call.isError ? 'err' : 'ok'
+  return `r:${call.tool}:${hash(stable(call.input))}:${contentId}:${err}${goalHash ? `:g:${goalHash}` : ''}`
+}
+export const textKey = (role: string, text: string, goalHash?: string) =>
+  `t:${role}:${hash(text)}${goalHash ? `:g:${goalHash}` : ''}`
+export const sentenceKey = (text: string, goalHash?: string) =>
+  `s:${hash(text)}${goalHash ? `:g:${goalHash}` : ''}`
 /** The text as the compaction will leave it before Jev's cuts: word compression is idempotent, so scores stay valid. */
 const prepared = (text: string, options: Pick<Options, 'textCompression'>, role: 'user' | 'assistant' = 'assistant') =>
   options.textCompression && role === 'assistant' ? compressWords(text) : text
 
 /** Unpinned, unprotected, not-yet-compacted messages whose text is long enough to be judged. */
 export function collectTexts(messages: readonly Message[], preserve: number, protect?: Protect): TextCandidate[] {
+  const activePrompts = activeUserPromptIndexes(messages)
   const out: TextCandidate[] = []
   messages.forEach((m, index) => {
-    if (isPinned(index, messages.length, preserve) || protect?.indexes.has(index) || (m.role === 'user' && protect?.noUserText) || hasNote(m.text) || hasSkillMarker(m.text)) return
+    if (
+      isPinned(index, messages.length, preserve) ||
+      activePrompts.has(index) ||
+      protect?.indexes.has(index) ||
+      (m.role === 'user' && protect?.noUserText) ||
+      hasNote(m.text) ||
+      hasSkillMarker(m.text)
+    )
+      return
     if (m.text.length > (m.role === 'assistant' ? ASSISTANT_TEXT_MIN : USER_TEXT_MIN)) out.push({ index, role: m.role, chars: m.text.length })
   })
   return out
 }
 
-export function questionsFor(calls: readonly ToolCall[], texts: readonly TextCandidate[], messages: readonly Message[], options: Options): Question[] {
+export function questionsFor(calls: readonly ToolCall[], texts: readonly TextCandidate[], messages: readonly Message[], options: Options, goalHash?: string): Question[] {
   const out: Question[] = []
   for (const call of calls) {
     if (call.pinned) continue
@@ -116,14 +125,14 @@ export function questionsFor(calls: readonly ToolCall[], texts: readonly TextCan
     out.push({
       name: `call_${call.id}`,
       callId: call.id,
-      key: callKey(call),
+      key: callKey(call, goalHash),
       thresholds: at,
       instructions: `Tool call ${call.id} (${call.tool}) should stay in the history: knowing this call was made, with its input, still matters for what the assistant does next`,
     })
     out.push({
       name: `result_${call.id}`,
       callId: call.id,
-      key: resultKey(call),
+      key: resultKey(call, goalHash),
       thresholds: at,
       instructions: `The full output of tool call ${call.id} (${call.tool}, ${call.resultChars} chars) should stay in the history verbatim: the assistant still needs its contents and re-running the tool would not do`,
     })
@@ -132,7 +141,7 @@ export function questionsFor(calls: readonly ToolCall[], texts: readonly TextCan
     const text = prepared(messages[t.index]?.text ?? '', options, t.role)
     out.push({
       name: `text_m${t.index}`,
-      key: textKey(t.role, text),
+      key: textKey(t.role, text, goalHash),
       textIndex: t.index,
       thresholds: t.role === 'assistant' ? [options.keepThreshold, options.abridgeThreshold] : [options.keepThreshold],
       instructions:
@@ -145,11 +154,11 @@ export function questionsFor(calls: readonly ToolCall[], texts: readonly TextCan
 }
 
 /** Sentence questions of one old assistant message that Jev did not stub: grouped per message, bounded by `planSentences`. */
-export function sentenceQuestions(index: number, text: string, threshold: number): { plan: SentencePlan; questions: Question[] } {
+export function sentenceQuestions(index: number, text: string, threshold: number, goalHash?: string): { plan: SentencePlan; questions: Question[] } {
   const plan = planSentences(text)
   const questions = plan.ask.map((a) => ({
     name: `sent_m${index}_s${a.segment}`,
-    key: sentenceKey(a.text),
+    key: sentenceKey(a.text, goalHash),
     thresholds: [threshold],
     textIndex: index,
     instructions: sentenceQuestion(`the assistant message at history index i=${index}`, a.text),
@@ -327,6 +336,55 @@ export function isShortNarration(text: string, maxChars: number, edited: readonl
 }
 
 /**
+ * Keeps every parallel tool-call batch intact: if any call in a batch (same assistant message
+ * or same user tool-result message) is not dropped, every `drop_call` in that batch becomes
+ * `drop_result` so no drop-note row is written into a kept assistant message or between a kept
+ * call and its result.
+ */
+export function downgradePartialBatches(messages: readonly Message[], tools: ReadonlyMap<string, ToolAction>): Map<string, ToolAction> {
+  const parent = new Map<string, string>()
+  const find = (id: string): string => {
+    let cur = id
+    while (parent.has(cur) && parent.get(cur) !== cur) cur = parent.get(cur)!
+    let node = id
+    while (parent.has(node) && parent.get(node) !== cur) {
+      const next = parent.get(node)!
+      parent.set(node, cur)
+      node = next
+    }
+    return cur
+  }
+  const union = (ids: readonly string[]) => {
+    if (ids.length === 0) return
+    const first = ids[0]!
+    if (!parent.has(first)) parent.set(first, first)
+    const rootA = find(first)
+    for (let i = 1; i < ids.length; i++) {
+      const id = ids[i]!
+      if (!parent.has(id)) parent.set(id, id)
+      const rootB = find(id)
+      if (rootB !== rootA) parent.set(rootB, rootA)
+    }
+  }
+  for (const m of messages) {
+    if (m.toolUses.length > 0) union(m.toolUses.map((t) => t.tool_use_id))
+    const results = m.toolResults ?? []
+    if (results.length > 0) union(results.map((r) => r.tool_use_id))
+  }
+  const allDropped = new Map<string, boolean>()
+  for (const id of parent.keys()) {
+    const root = find(id)
+    const isDropped = tools.get(id) === 'drop_call'
+    allDropped.set(root, (allDropped.get(root) ?? true) && isDropped)
+  }
+  const out = new Map<string, ToolAction>(tools)
+  for (const [id, action] of tools) {
+    if (action === 'drop_call' && parent.has(id) && allDropped.get(find(id)) === false) out.set(id, 'drop_result')
+  }
+  return out
+}
+
+/**
  * Rebuilds the conversation. A dropped call leaves a one-line note in its assistant message and
  * takes its result with it; a dropped result keeps a bounded head, the failure lines and a note;
  * text is abridged or stubbed. Only messages whose content changes are rebuilt (the assistant-side
@@ -340,6 +398,7 @@ export function applyDecisions(
   counts?: ApplyCounts,
   shrink?: Shrink,
 ): Message[] {
+  const safeTools = downgradePartialBatches(messages, tools)
   const out: Message[] = []
   // Rebuilt assistant messages that hold nothing but a drop note; runs of them collapse into the first.
   const noteOnly = new Map<Message, Tally>()
@@ -350,7 +409,7 @@ export function applyDecisions(
   const textCalls = new Set<Message>()
   const edited = shrink?.narration ? editedPaths(messages) : []
   messages.forEach((message, index) => {
-    const dropped = (id: string) => tools.get(id) === 'drop_call'
+    const dropped = (id: string) => safeTools.get(id) === 'drop_call'
     const rewritten = rewriteText(message, texts.get(index), index, shrink)
     let text = rewritten.text
     if (text !== message.text && text.length < message.text.length) {
@@ -371,7 +430,7 @@ export function applyDecisions(
     const toolResults = (message.toolResults ?? [])
       .filter((r) => !dropped(r.tool_use_id))
       .map((r) => {
-        if (tools.get(r.tool_use_id) !== 'drop_result') return r
+        if (safeTools.get(r.tool_use_id) !== 'drop_result') return r
         const cut = truncatedResultText(r.text, r.isError, headChars)
         if (cut === r.text) return r
         if (counts) counts.truncated++
@@ -517,9 +576,10 @@ type Gathered = {
  * the messages Jev did not stub, so a second phase runs once the text scores are known.
  */
 async function gather(messages: readonly Message[], ask: JevAsker, opts: Options, memory: Scores, run: RunOptions): Promise<Gathered> {
+  const goalHash = hash(opts.goal || goalFromMessages(messages))
   const calls = collectToolCalls(messages, opts.preserveRecentMessages, run.protect)
   const texts = collectTexts(messages, opts.preserveRecentMessages, run.protect)
-  const questions = questionsFor(calls, texts, messages, opts)
+  const questions = questionsFor(calls, texts, messages, opts, goalHash)
   const scores = new Map<string, number>()
   const fresh: Scores = {}
   const plans = new Map<number, SentencePlan>()
@@ -547,7 +607,7 @@ async function gather(messages: readonly Message[], ask: JevAsker, opts: Options
       planned.add(t.index)
       const text = prepared(messages[t.index]?.text ?? '', opts)
       if (text.length <= SENTENCE_MIN_CHARS || hasNote(text)) continue
-      const { plan, questions: qs } = sentenceQuestions(t.index, text, opts.sentenceKeepThreshold)
+      const { plan, questions: qs } = sentenceQuestions(t.index, text, opts.sentenceKeepThreshold, goalHash)
       if (qs.length === 0) continue
       plans.set(t.index, plan)
       out.push(...qs)
@@ -639,13 +699,15 @@ export async function compact(
   const { calls, texts, scores, fresh, plans, stateTokens, stateStage, requests, abandoned, failed, reused } = await gather(messages, ask, opts, memory, run)
 
   const score = (name: string) => scores.get(name) ?? 1
-  const tools = new Map<string, ToolAction>()
+  const rawTools = new Map<string, ToolAction>()
   for (const call of calls) {
     if (call.pinned) continue
     let action = decideTool(call, score(`call_${call.id}`), score(`result_${call.id}`), opts.keepThreshold)
     if (action === 'drop_call' && isMutating(call.tool)) action = 'drop_result'
-    if (action !== 'keep') tools.set(call.tool_use_id, action)
+    if (action !== 'keep') rawTools.set(call.tool_use_id, action)
   }
+  const tools = downgradePartialBatches(messages, rawTools)
+  const activePrompts = activeUserPromptIndexes(messages)
   const textActions = new Map<number, TextAction>()
   for (const t of texts) {
     const action = decideText(t.role, score(`text_m${t.index}`), opts, t.chars)
@@ -663,6 +725,7 @@ export async function compact(
   }
   const skip = (index: number, role: 'user' | 'assistant') =>
     isPinned(index, messages.length, opts.preserveRecentMessages) ||
+    activePrompts.has(index) ||
     run.protect?.indexes.has(index) === true ||
     (role === 'user' && run.protect?.noUserText === true) ||
     hasSkillMarker(messages[index]?.text ?? '')
