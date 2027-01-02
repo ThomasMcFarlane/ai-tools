@@ -618,8 +618,9 @@ describe('drop note collapsing', () => {
   test('a message with real text or a kept tool use breaks the run', () => {
     const messages = [user('go'), ...bash('a'), assistant('keep this'), ...bash('b'), ...bash('c'), ...bash('k'), user('end')]
     const { out } = dropAll(messages, ['a', 'b', 'c'])
-    expect(out.map((m) => m.text)).toEqual(['go', '[jev dropped Bash: cmd a]', 'keep this', '[jev dropped 2 calls: Bash ×2]', '', '', 'end'])
-    expect(out[4]?.toolUses.length).toBe(1)
+    // OPUS-01: drop note between leading assistant text ('keep this') and following kept tool call ('k') is omitted so it never splits a multi-row assistant message.
+    expect(out.map((m) => m.text)).toEqual(['go', '[jev dropped Bash: cmd a]', 'keep this', '', '', 'end'])
+    expect(out[3]?.toolUses.length).toBe(1)
   })
 })
 
@@ -1301,6 +1302,22 @@ describe('OPUS-01: parallel tool_use batches stay intact and adjacent', () => {
     expect(out.flatMap((m) => m.toolUses).map((t) => t.tool_use_id)).toEqual(['a', 'c'])
     expect(out.some((m) => m.text.includes('jev dropped'))).toBe(false)
   })
+
+  test('leading assistant text row followed by a dropped call and a kept call omits the note-only row', async () => {
+    const resD = long(1200, 'd')
+    const resK = long(1200, 'k')
+    const lead = assistant('Checking both files now.', { handle: 'a-lead' })
+    const messages = [user('start'), lead, ...call('d', resD), ...call('k', resK), ...tail()]
+    const jev = fakeJev({ call_t1: 0.1, result_t1: 0.1, call_t2: 0.9, result_t2: 0.9 })
+    const { messages: out, stats } = await compact(messages, jev.ask)
+    expect(pairsIntact(out)).toBe(true)
+    expect(pairsAdjacent(out)).toBe(true)
+    expect(stats).toMatchObject({ toolsKept: 1, resultsTruncated: 0, callsDropped: 1 })
+    expect(out.some((m) => m.text.includes('jev dropped'))).toBe(false)
+    expect(out[1]?.role).toBe('assistant')
+    expect(out[2]?.toolUses.map((t) => t.tool_use_id)).toEqual(['k'])
+    expect(out[3]?.toolResults?.map((r) => r.tool_use_id)).toEqual(['k'])
+  })
 })
 
 describe('ASTRA-18: active user prompt is pinned verbatim', () => {
@@ -1377,6 +1394,7 @@ describe('ASTRA-18: active user prompt is pinned verbatim', () => {
     expect(fitted.stage).toBe('active prompt abridged')
     const entry = fitted.state.history.find((e) => e.i === 1)
     expect(entry?.text).toContain('chars omitted')
+    expect(fitted.visibleCalls.size).toBeGreaterThan(0)
     expect(messages[1]?.text).toBe(giantPrompt)
   })
 })

@@ -517,8 +517,9 @@ export function applyDecisions(
 const hasToolContent = (m: Message | undefined) => m !== undefined && (m.toolUses.length > 0 || (m.toolResults ?? []).length > 0)
 
 /**
- * Removes note-only drop rows that sit directly between tool call/result rows so they never
- * split an interleaved parallel batch (e.g. `use A, result A, note(B), use C, result C`).
+ * Removes note-only drop rows that sit directly between tool call/result rows (or between a
+ * leading assistant text row and a following tool row) so they never split an interleaved
+ * parallel batch or a multi-row assistant message (e.g. `text -> note -> tool_use`).
  */
 function withoutInterleavedNotes(list: Message[], noteOnly: ReadonlyMap<Message, Tally>): Message[] {
   return list.filter((m, idx) => {
@@ -527,7 +528,7 @@ function withoutInterleavedNotes(list: Message[], noteOnly: ReadonlyMap<Message,
     while (prevIdx >= 0 && noteOnly.has(list[prevIdx]!)) prevIdx--
     let nextIdx = idx + 1
     while (nextIdx < list.length && noteOnly.has(list[nextIdx]!)) nextIdx++
-    return !(hasToolContent(list[prevIdx]) && hasToolContent(list[nextIdx]))
+    return !((hasToolContent(list[prevIdx]) || list[prevIdx]?.role === 'assistant') && hasToolContent(list[nextIdx]))
   })
 }
 
